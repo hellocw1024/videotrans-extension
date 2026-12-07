@@ -1,0 +1,366 @@
+#videotrans-overlay {
+  position: fixed;
+  left: 50%;
+  bottom: 9%;
+  transform: translateX(-50%);
+  z-index: 2147483647;
+  width: max-content;
+  max-width: min(82vw, 900px);
+  min-width: 0;
+  padding: 8px 16px;
+  border-radius: 8px;
+  background: rgba(12, 14, 18, 0.8);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.42);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+  text-align: center;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  line-height: 1.4;
+  user-select: none;
+  cursor: grab;
+  transition: opacity 0.18s ease, bottom 0.18s ease, background 0.2s ease;
+  pointer-events: auto;
+  box-sizing: border-box;
+}
+
+/* 嵌入视频内部时的定位与样式 */
+#videotrans-overlay.vt-in-video {
+  position: absolute;
+  left: 50%;
+  bottom: var(--vt-native-bottom, 14px);
+  transform: translateX(-50%);
+  z-index: 60;
+  max-width: calc(100% - 24px);
+  padding: 5px 12px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.78);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+/* 仅显示中文字幕时，贴近原生字幕的紧凑样式 */
+#videotrans-overlay.vt-in-video.vt-zh-only {
+  padding: 4px 12px;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-color: transparent;
+}
+
+/* 鼠标悬停视频或显示控制栏时，自动上移避开底部播放控制条与进度条 */
+[data-testid="videoComponent"]:hover #videotrans-overlay.vt-in-video:not(.vt-user-dragged),
+[data-testid="videoPlayer"]:hover #videotrans-overlay.vt-in-video:not(.vt-user-dragged),
+.html5-video-player:not(.ytp-autohide) #videotrans-overlay.vt-in-video:not(.vt-user-dragged) {
+  bottom: max(var(--vt-native-bottom, 14px), 66px);
+}
+
+/* 隐藏浏览器原生 WebVTT/CC 字幕轨显示（仍保留 textTracks 可读） */
+video.vt-hide-native-cue::cue {
+  opacity: 0 !important;
+  visibility: hidden !important;
+  color: transparent !important;
+  background: transparent !important;
+  background-color: transparent !important;
+  text-shadow: none !important;
+}
+
+/* 隐藏平台自定义 DOM 原生英文字幕（保持 opacity:0 以便继续读取文本与位置） */
+.vt-native-cap-hidden {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+#videotrans-overlay:active {
+  cursor: grabbing;
+}
+
+#videotrans-overlay.vt-hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+#videotrans-overlay .vt-badge {
+  position: absolute;
+  top: -22px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(24, 28, 36, 0.85);
+  color: #93c5fd;
+  border: 1px solid rgba(147, 197, 253, 0.3);
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+  pointer-events: none;
+}
+
+#videotrans-overlay:hover .vt-badge,
+#videotrans-overlay.vt-show-badge .vt-badge {
+  opacity: 1;
+}
+
+#videotrans-overlay .vt-zh {
+  font-size: var(--vt-font-size, 18px);
+  font-weight: 600;
+  color: #ffffff;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
+  letter-spacing: 0.2px;
+  word-break: break-word;
+}
+
+#videotrans-overlay .vt-orig {
+  margin-top: 4px;
+  font-size: calc(var(--vt-font-size, 18px) * 0.78);
+  font-weight: 400;
+  color: rgba(226, 232, 240, 0.85);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
+  word-break: break-word;
+}
+
+#videotrans-overlay.vt-zh-only .vt-orig {
+  display: none;
+}
+
+#videotrans-overlay .vt-error {
+  color: #fca5a5;
+  font-size: 13px;
+}
+
+/* ================= 网页图片悬停「译图」按钮 ================= */
+#videotrans-img-btn {
+  position: fixed;
+  z-index: 2147483646;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.86);
+  color: #f8fafc;
+  border: 1px solid rgba(96, 165, 250, 0.55);
+  font-size: 12px;
+  font-weight: 600;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  transition: transform 0.12s ease, background 0.15s ease;
+  display: none;
+}
+
+#videotrans-img-btn:hover {
+  background: #2563eb;
+  transform: scale(1.04);
+}
+
+/* ================= 图片翻译结果浮窗 ================= */
+#videotrans-img-card {
+  position: fixed;
+  top: 72px;
+  right: 24px;
+  z-index: 2147483647;
+  width: min(400px, calc(100vw - 32px));
+  max-height: 75vh;
+  display: none;
+  flex-direction: column;
+  background: rgba(15, 23, 42, 0.95);
+  color: #f8fafc;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 12px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  overflow: hidden;
+}
+
+#videotrans-img-card.vt-open {
+  display: flex;
+}
+
+#videotrans-img-card .vt-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  background: rgba(30, 41, 59, 0.9);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+  cursor: grab;
+  user-select: none;
+}
+
+#videotrans-img-card .vt-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #93c5fd;
+}
+
+#videotrans-img-card .vt-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#videotrans-img-card .vt-card-btn {
+  background: rgba(51, 65, 85, 0.85);
+  color: #e2e8f0;
+  border: none;
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+#videotrans-img-card .vt-card-btn:hover {
+  background: #3b82f6;
+  color: #ffffff;
+}
+
+#videotrans-img-card .vt-card-body {
+  padding: 12px 14px;
+  overflow-y: auto;
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+
+#videotrans-img-card .vt-card-section-title {
+  font-size: 11px;
+  color: #94a3b8;
+  margin-bottom: 4px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+
+#videotrans-img-card .vt-card-zh {
+  color: #ffffff;
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin-bottom: 12px;
+}
+
+#videotrans-img-card .vt-card-orig {
+  color: #cbd5e1;
+  font-size: 12px;
+  background: rgba(30, 41, 59, 0.7);
+  border-radius: 8px;
+  padding: 8px 10px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+#videotrans-img-card .vt-card-engine {
+  margin-top: 10px;
+  font-size: 11px;
+  color: #64748b;
+  text-align: right;
+}
+
+#videotrans-img-card .vt-card-error {
+  color: #fca5a5;
+  font-size: 13px;
+}
+
+/* ================= YouTube & X 播放器控制栏翻译图标 ================= */
+.vt-yt-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  vertical-align: top !important;
+  width: 48px !important;
+  height: 100% !important;
+  padding: 0 !important;
+  background: transparent !important;
+  border: none !important;
+  cursor: pointer !important;
+  opacity: 0.92;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.vt-yt-btn:hover {
+  opacity: 1;
+}
+
+.vt-x-player-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  width: 32px;
+  height: 32px;
+  margin: 0 2px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s ease, transform 0.12s ease;
+}
+
+.vt-x-player-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.vt-x-player-btn:active,
+.vt-yt-btn:active {
+  transform: scale(0.92);
+}
+
+.vt-icon-badge {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 22px !important;
+  height: 22px !important;
+  border-radius: 6px !important;
+  overflow: hidden !important;
+  background: rgba(255, 255, 255, 0.16) !important;
+  border: 1px solid rgba(255, 255, 255, 0.32) !important;
+  padding: 0 !important;
+  box-sizing: border-box !important;
+  transition: filter 0.2s ease, opacity 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease !important;
+}
+
+.vt-yt-btn .vt-icon-badge {
+  width: 24px !important;
+  height: 24px !important;
+  border-radius: 6px !important;
+}
+
+.vt-icon-img {
+  display: block !important;
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: cover !important;
+  pointer-events: none !important;
+  filter: grayscale(0.85) brightness(0.95) !important;
+  opacity: 0.82 !important;
+  transition: filter 0.2s ease, opacity 0.2s ease !important;
+}
+
+.vt-yt-btn:hover .vt-icon-img,
+.vt-x-player-btn:hover .vt-icon-img {
+  opacity: 0.96 !important;
+}
+
+.vt-player-active .vt-icon-badge {
+  border-color: rgba(255, 255, 255, 0.55) !important;
+  box-shadow: 0 0 10px rgba(255, 88, 51, 0.55) !important;
+}
+
+.vt-player-active .vt-icon-img {
+  filter: none !important;
+  opacity: 1 !important;
+}
+
+.vt-player-capturing .vt-icon-badge {
+  border-color: rgba(255, 255, 255, 0.75) !important;
+  box-shadow: 0 0 0 2px rgba(255, 88, 51, 0.5), 0 0 12px rgba(225, 29, 72, 0.8) !important;
+}
+
+.vt-player-capturing .vt-icon-img {
+  filter: none !important;
+  opacity: 1 !important;
+}
+

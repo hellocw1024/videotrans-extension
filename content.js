@@ -1,0 +1,1862 @@
+(() => {
+  if (window.__VIDEOTRANS_CONTENT_LOADED__) return;
+  window.__VIDEOTRANS_CONTENT_LOADED__ = true;
+
+  const HOST = location.hostname;
+  const IS_YOUTUBE = HOST.includes('youtube.com');
+  const IS_X = HOST === 'x.com' || HOST.endsWith('.x.com') || HOST.includes('twitter.com');
+
+  // ================= 注入 MAIN world 拦截器 =================
+  function injectHookScript() {
+    try {
+      const script = document.createElement('script');
+      script.src = chrome.runtime.getURL('injected.js');
+      script.onload = () => script.remove();
+      (document.head || document.documentElement).appendChild(script);
+    } catch (_) {}
+  }
+  injectHookScript();
+
+  // ================= 状态管理 =================
+  let settings = {
+    enabled: true,
+    mode: 'hybrid', // 'hybrid' | 'subtitle' | 'audio'
+    displayMode: 'bilingual', // 'bilingual' | 'zh_only'
+    fontSize: 18,
+    ttsEnabled: false,
+    ttsVoice: 'auto',
+    ttsRate: 1.15,
+    duckVolume: 18,
+    imageTranslateHover: true
+  };
+
+  let interceptedCues = [];
+  let activeVideo = null;
+  let audioCapturing = false;
+  let directCaptureActive = false;
+  let directCaptureState = {
+    stream: null,
+    audioCtx: null,
+    analyser: null,
+    recorder: null,
+    vadTimer: null,
+    chunks: [],
+    speechDetected: false,
+    chunkStartTime: 0,
+    lastSpeechTime: 0
+  };
+  let lastRenderedOrig = '';
+  let lastDisplayedZh = '';
+  let hideTimer = null;
+  const localTranslationCache = new Map();
+  const pendingTranslations = new Map();
+
+  // ================= 中文语音配音 + 自动压低原声 =================
+  let isDucked = false;
+  let duckedVideo = null;
+  let savedVolume = 1.0;
+  let restoreVolumeTimer = null;
+  let lastSpokenText = '';
+  let cachedZhVoice = null;
+
+  function pickBestChineseVoice() {
+    if (!('speechSynthesis' in window)) return null;
+    const voices = window.speechSynthesis.getVoices() || [];
+    if (voices.length === 0) return cachedZhVoice;
+
+    // 1. 优先使用用户在插件中指定的音色
+    const selectedKey = settings.ttsVoice;
+    if (selectedKey && selectedKey !== 'auto') {
+      const exact = voices.find((v) => v.voiceURI === selectedKey || v.name === selectedKey);
+      if (exact) {
+        cachedZhVoice = exact;
+        return exact;
+      }
+    }
+
+    // 2. 自动推荐：优先系统高清/自然中文音色，再回退到标准普通话
+    const zhVoices = voices.filter(
+      (v) =>
+        /^zh\b|^zh[-_]|^cmn|^yue/i.test(v.lang || '') ||
+        /普通话|國語|粤語|中文|Chinese|Mandarin|Cantonese/i.test(v.name || '')
+    );
+    if (zhVoices.length === 0) return null;
+
+    const zhCn = zhVoices.filter((v) => /^zh(-|_)?(CN|Hans|SG)/i.test(v.lang || '') || v.lang === 'zh');
+    const pool = zhCn.length > 0 ? zhCn : zhVoices;
+    const preferred =
+      pool.find((v) => /Premium|Natural|Neural/i.test(v.name)) ||
+      pool.find((v) => /Google\s*普通话|Enhanced|Tingting|Xiaoxiao|Yunjian|Yunxi|Meijia/i.test(v.name));
+    cachedZhVoice = preferred || pool[0];
+    return cachedZhVoice;
+  }
+
+  if ('speechSynthesis' in window) {
+    window.speechSynthesis.onvoiceschanged = () => pickBestChineseVoice();
+    pickBestChineseVoice();
+  }
+
+  function duckVideoVolume(video) {
+    if (!video) return;
+    if (restoreVolumeTimer) {
+      clearTimeout(restoreVolumeTimer);
+      restoreVolumeTimer = null;
+    }
+    if (isDucked && duckedVideo && duckedVideo !== video) {
+      try {
+        duckedVideo.volume = savedVolume;
+      } catch (_) {}
+      isDucked = false;
+    }
+    if (!isDucked) {
+      savedVolume = typeof video.volume === 'number' ? video.volume : 1.0;
+      duckedVideo = video;
+      isDucked = true;
+    }
+    const ratio = Math.max(0, Math.min(0.6, (Number(settings.duckVolume) || 0) / 100));
+    try {
+      video.volume = Math.max(0, Math.min(1, savedVolume * ratio));
+    } catch (_) {}
+  }
+
+  function restoreVideoVolume(immediate = false) {
+    if (!isDucked || !duckedVideo) return;
+    if (restoreVolumeTimer) {
+      clearTimeout(restoreVolumeTimer);
+      restoreVolumeTimer = null;
+    }
+    const doRestore = () => {
+      if (duckedVideo && isDucked) {
+        try {
+          duckedVideo.volume = Math.max(0, Math.min(1, savedVolume));
+        } catch (_) {}
+      }
+      isDucked = false;
+      duckedVideo = null;
+    };
+    if (immediate) {
+      doRestore();
+    } else {
+      restoreVolumeTimer = setTimeout(doRestore, 380);
+    }
+  }
+
+  function stopDubbing(immediateRestore = true) {
+    if ('speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch (_) {}
+    }
+    lastSpokenText = '';
+    restoreVideoVolume(immediateRestore);
+  }
+
+  function speakChinese(text) {
+    if (!settings.enabled || !settings.ttsEnabled) return;
+    if (!('speechSynthesis' in window)) return;
+    const clean = (text || '').trim();
+    if (!clean || clean === lastSpokenText) return;
+
+    const video = activeVideo || pickBestVideo();
+    if (video && video.paused) return;
+
+    lastSpokenText = clean;
+    try {
+      window.speechSynthesis.cancel();
+    } catch (_) {}
+
+    const utter = new SpeechSynthesisUtterance(clean);
+    const voice = pickBestChineseVoice();
+    utter.lang = voice?.lang || 'zh-CN';
+    if (voice) utter.voice = voice;
+    utter.rate = Math.max(0.8, Math.min(1.8, Number(settings.ttsRate) || 1.15));
+    utter.volume = 1.0;
+
+    utter.onstart = () => duckVideoVolume(video || activeVideo);
+    utter.onend = () => {
+      if (!window.speechSynthesis.speaking) restoreVideoVolume(false);
+    };
+    utter.onerror = () => restoreVideoVolume(false);
+
+    duckVideoVolume(video || activeVideo);
+    window.speechSynthesis.speak(utter);
+  }
+
+  function bindVideoPauseGuard(video) {
+    if (!video || video.__vtPauseBound) return;
+    video.__vtPauseBound = true;
+    video.addEventListener('pause', () => stopDubbing(true));
+    video.addEventListener('seeking', () => stopDubbing(true));
+    video.addEventListener('ended', () => stopDubbing(true));
+  }
+
+  // ================= 字幕浮层（直接嵌入视频内部 + 拖拽 + 全屏同步） =================
+  let overlayEl = null;
+  let badgeEl = null;
+  let zhEl = null;
+  let origEl = null;
+  let hiddenCueVideo = null;
+  const hiddenNativeCapEls = new Set();
+
+  function getVideoOverlayHost(video) {
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+    if (fsEl && fsEl.tagName !== 'VIDEO') {
+      return { host: fsEl, inVideo: true };
+    }
+
+    const v = video || activeVideo || pickBestVideo();
+    if (v) {
+      let host = null;
+      if (IS_YOUTUBE) {
+        host = v.closest('.html5-video-player') || document.querySelector('#movie_player') || v.parentElement;
+      } else if (IS_X) {
+        host = v.closest('[data-testid="videoComponent"]') || v.closest('[data-testid="videoPlayer"]') || v.parentElement;
+      } else {
+        let cur = v.parentElement;
+        while (cur && cur !== document.body && cur !== document.documentElement) {
+          const r = cur.getBoundingClientRect();
+          if (r.width >= 160 && r.height >= 90) {
+            host = cur;
+            break;
+          }
+          cur = cur.parentElement;
+        }
+      }
+
+      if (host && host !== document.body && host !== document.documentElement) {
+        if (window.getComputedStyle(host).position === 'static') {
+          host.style.position = 'relative';
+        }
+        return { host, inVideo: true };
+      }
+    }
+
+    return { host: document.body, inVideo: false };
+  }
+
+  function resetOverlayPosition(el) {
+    if (!el) return;
+    el.classList.remove('vt-user-dragged');
+    el.style.left = '';
+    el.style.top = '';
+    el.style.right = '';
+    el.style.bottom = '';
+    el.style.transform = '';
+  }
+
+  function ensureOverlay(video = null) {
+    if (!overlayEl) {
+      overlayEl = document.createElement('div');
+      overlayEl.id = 'videotrans-overlay';
+      overlayEl.className = 'vt-hidden';
+
+      badgeEl = document.createElement('div');
+      badgeEl.className = 'vt-badge';
+      badgeEl.textContent = 'VideoTrans 双语字幕';
+
+      zhEl = document.createElement('div');
+      zhEl.className = 'vt-zh';
+
+      origEl = document.createElement('div');
+      origEl.className = 'vt-orig';
+
+      overlayEl.appendChild(badgeEl);
+      overlayEl.appendChild(zhEl);
+      overlayEl.appendChild(origEl);
+
+      // 防止点击/拖拽字幕时触发 X/YouTube 暂停或跳转推文详情页
+      overlayEl.addEventListener('click', (e) => e.stopPropagation());
+      overlayEl.addEventListener('pointerdown', (e) => e.stopPropagation());
+
+      enableDragging(overlayEl);
+      applyOverlayStyle();
+    }
+
+    const { host, inVideo } = getVideoOverlayHost(video);
+    overlayEl.classList.toggle('vt-in-video', inVideo);
+    if (host && overlayEl.parentElement !== host) {
+      resetOverlayPosition(overlayEl);
+      overlayEl.style.removeProperty('--vt-native-bottom');
+      host.appendChild(overlayEl);
+    }
+    return overlayEl;
+  }
+
+  function applyOverlayStyle() {
+    if (!overlayEl) return;
+    overlayEl.style.setProperty('--vt-font-size', `${settings.fontSize || 18}px`);
+    overlayEl.classList.toggle('vt-zh-only', settings.displayMode === 'zh_only');
+    if (!settings.enabled) {
+      overlayEl.classList.add('vt-hidden');
+      toggleNativeCaptionsHidden(false);
+      stopDubbing(true);
+    }
+    if (!settings.ttsEnabled) {
+      stopDubbing(true);
+    }
+    if (!settings.imageTranslateHover && imgHoverBtn) {
+      imgHoverBtn.style.display = 'none';
+    }
+  }
+
+  function findXNativeCaptionElements(video, origText) {
+    if (!IS_X) return [];
+    const root = getXPlayerRoot(video);
+    if (!root) return [];
+
+    const matched = new Set();
+    const explicit = root.querySelectorAll(
+      '[data-testid*="caption"], [data-testid*="subtitle"], [aria-live="polite"], [aria-live="assertive"]'
+    );
+    for (const el of explicit) {
+      if (el.closest('#videotrans-overlay') || el.closest('button') || el.closest('[role="slider"]')) continue;
+      const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t && !/^\d+:\d+(\s*\/\s*\d+:\d+)?$/.test(t)) {
+        matched.add(el);
+      }
+    }
+
+    // 若 X 使用混淆类名渲染自定义 DOM 字幕，通过当前英文字幕文本精准定位其节点
+    const cleanOrig = (origText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (matched.size === 0 && cleanOrig.length >= 4) {
+      const rootRect = root.getBoundingClientRect();
+      const nodes = root.querySelectorAll('div, span, p');
+      let bestEl = null;
+      let bestLen = Infinity;
+      for (const el of nodes) {
+        if (
+          el.id === 'videotrans-overlay' ||
+          el.closest('#videotrans-overlay') ||
+          el.closest('button') ||
+          el.closest('[role="slider"]')
+        ) {
+          continue;
+        }
+        // 只匹配叶子或紧凑的字幕包裹层，避免误选整个播放器容器
+        if (el.querySelector('video, button, [role="slider"]')) continue;
+        const t = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (!t || t.length > cleanOrig.length * 2 + 40) continue;
+        const isMatch = t === cleanOrig || t.includes(cleanOrig) || (t.length >= 6 && cleanOrig.includes(t));
+        if (!isMatch) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        if (rootRect.height > 0 && r.bottom < rootRect.top + rootRect.height * 0.45) continue;
+        if (t.length < bestLen) {
+          bestLen = t.length;
+          bestEl = el;
+        }
+      }
+      if (bestEl) {
+        // 如果外层紧邻是一个只包裹该字幕文本的胶囊背景 div，一起隐藏避免留下空黑框
+        let target = bestEl;
+        while (
+          target.parentElement &&
+          target.parentElement !== root &&
+          !target.parentElement.querySelector('video, button, [role="slider"]') &&
+          (target.parentElement.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase() ===
+            (bestEl.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase()
+        ) {
+          target = target.parentElement;
+        }
+        matched.add(target);
+      }
+    }
+
+    return Array.from(matched);
+  }
+
+  function syncOverlayToNativeCaptionRect(capEl) {
+    if (!overlayEl || !capEl || overlayEl.classList.contains('vt-user-dragged')) return;
+    if (!overlayEl.classList.contains('vt-in-video') || !overlayEl.parentElement) return;
+    const hostRect = overlayEl.parentElement.getBoundingClientRect();
+    const capRect = capEl.getBoundingClientRect();
+    if (hostRect.height <= 0 || capRect.height <= 0 || capRect.width <= 0) return;
+    const bottomOffset = Math.round(hostRect.bottom - capRect.bottom);
+    if (bottomOffset >= 4 && bottomOffset <= hostRect.height * 0.45) {
+      overlayEl.style.setProperty('--vt-native-bottom', `${bottomOffset}px`);
+    }
+  }
+
+  function restoreHiddenNativeDomCaptions() {
+    hiddenNativeCapEls.forEach((el) => {
+      try { el.classList.remove('vt-native-cap-hidden'); } catch (_) {}
+    });
+    hiddenNativeCapEls.clear();
+  }
+
+  function toggleNativeCaptionsHidden(hideNative, video = null, origText = '') {
+    const v = video || activeVideo || pickBestVideo();
+
+    if (!hideNative) {
+      if (IS_YOUTUBE) {
+        const ytCap = document.querySelector('.ytp-caption-window-container');
+        if (ytCap) {
+          ytCap.style.opacity = '';
+          ytCap.style.pointerEvents = '';
+        }
+      }
+      if (hiddenCueVideo) {
+        hiddenCueVideo.classList.remove('vt-hide-native-cue');
+        hiddenCueVideo = null;
+      }
+      document.querySelectorAll('video.vt-hide-native-cue').forEach((el) => {
+        el.classList.remove('vt-hide-native-cue');
+      });
+      restoreHiddenNativeDomCaptions();
+      if (overlayEl) {
+        overlayEl.style.removeProperty('--vt-native-bottom');
+      }
+      return;
+    }
+
+    if (IS_YOUTUBE) {
+      const ytCap = document.querySelector('.ytp-caption-window-container');
+      const ytWin = document.querySelector('.ytp-caption-window-bottom, .caption-window');
+      if (ytWin) {
+        syncOverlayToNativeCaptionRect(ytWin);
+      }
+      if (ytCap) {
+        ytCap.style.opacity = '0';
+        ytCap.style.pointerEvents = 'none';
+      }
+    }
+
+    if (v) {
+      if (hiddenCueVideo && hiddenCueVideo !== v) {
+        hiddenCueVideo.classList.remove('vt-hide-native-cue');
+      }
+      v.classList.add('vt-hide-native-cue');
+      hiddenCueVideo = v;
+    }
+
+    if (IS_X && v) {
+      restoreHiddenNativeDomCaptions();
+      const capEls = findXNativeCaptionElements(v, origText);
+      if (capEls.length > 0) {
+        syncOverlayToNativeCaptionRect(capEls[0]);
+        capEls.forEach((el) => {
+          el.classList.add('vt-native-cap-hidden');
+          hiddenNativeCapEls.add(el);
+        });
+      }
+    }
+  }
+
+  function toggleYouTubeNativeCaptions(hideNative) {
+    toggleNativeCaptionsHidden(hideNative, activeVideo);
+  }
+
+  function enableDragging(el, handleEl = el) {
+    let dragging = false;
+    let isAbsolute = false;
+    let startX = 0;
+    let startY = 0;
+    let startLeft = 0;
+    let startTop = 0;
+    let maxLeft = 0;
+    let maxTop = 0;
+
+    handleEl.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || e.target.tagName === 'BUTTON') return;
+      dragging = true;
+      isAbsolute = window.getComputedStyle(el).position === 'absolute';
+      const rect = el.getBoundingClientRect();
+      const parentRect =
+        isAbsolute && el.offsetParent
+          ? el.offsetParent.getBoundingClientRect()
+          : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+
+      startX = e.clientX;
+      startY = e.clientY;
+      startLeft = rect.left - parentRect.left;
+      startTop = rect.top - parentRect.top;
+      maxLeft = Math.max(4, parentRect.width - rect.width - 4);
+      maxTop = Math.max(4, parentRect.height - rect.height - 4);
+
+      if (el.id === 'videotrans-overlay') {
+        el.classList.add('vt-user-dragged');
+      }
+      el.style.transform = 'none';
+      el.style.right = 'auto';
+      el.style.bottom = 'auto';
+      el.style.left = `${startLeft}px`;
+      el.style.top = `${startTop}px`;
+      e.stopPropagation();
+      e.preventDefault();
+    });
+
+    window.addEventListener('mousemove', (e) => {
+      if (!dragging) return;
+      const nx = Math.max(4, Math.min(maxLeft, startLeft + (e.clientX - startX)));
+      const ny = Math.max(4, Math.min(maxTop, startTop + (e.clientY - startY)));
+      el.style.left = `${nx}px`;
+      el.style.top = `${ny}px`;
+    });
+
+    window.addEventListener('mouseup', () => {
+      dragging = false;
+    });
+
+    if (el.id === 'videotrans-overlay') {
+      el.addEventListener('dblclick', (e) => {
+        e.stopPropagation();
+        resetOverlayPosition(el);
+      });
+    }
+  }
+
+  function showSubtitle(zhText, origText, sourceLabel = '字幕翻译', autoHideMs = 0, shouldSpeak = false) {
+    if (!settings.enabled) return;
+    const video = activeVideo || pickBestVideo();
+    ensureOverlay(video);
+    badgeEl.textContent = settings.ttsEnabled ? `${sourceLabel} · 配音中` : sourceLabel;
+    zhEl.className = 'vt-zh';
+    zhEl.textContent = zhText || '';
+    origEl.textContent = origText || '';
+    overlayEl.classList.remove('vt-hidden');
+
+    // 当处于原生字幕翻译状态时隐藏原英文字幕（仅显示中文时直接在原位置替换为中文；双语时避免英文重影）
+    if (!audioCapturing && origText) {
+      toggleNativeCaptionsHidden(true, video, origText);
+    }
+
+    if (shouldSpeak && zhText) {
+      speakChinese(zhText);
+    }
+
+    if (hideTimer) {
+      clearTimeout(hideTimer);
+      hideTimer = null;
+    }
+    if (autoHideMs > 0) {
+      hideTimer = setTimeout(() => {
+        if (overlayEl) overlayEl.classList.add('vt-hidden');
+      }, autoHideMs);
+    }
+  }
+
+  function showError(msg) {
+    if (!settings.enabled) return;
+    ensureOverlay(activeVideo || pickBestVideo());
+    badgeEl.textContent = 'VideoTrans 提示';
+    zhEl.className = 'vt-error';
+    zhEl.textContent = msg;
+    origEl.textContent = '';
+    overlayEl.classList.remove('vt-hidden');
+    if (hideTimer) clearTimeout(hideTimer);
+    hideTimer = setTimeout(() => {
+      if (overlayEl) overlayEl.classList.add('vt-hidden');
+    }, 5500);
+  }
+
+  function hideSubtitle() {
+    if (overlayEl) overlayEl.classList.add('vt-hidden');
+    lastDisplayedZh = '';
+    toggleNativeCaptionsHidden(false);
+  }
+
+  document.addEventListener('fullscreenchange', () => ensureOverlay(activeVideo || pickBestVideo()));
+  document.addEventListener('webkitfullscreenchange', () => ensureOverlay(activeVideo || pickBestVideo()));
+
+  // ================= 翻译请求与预加载 =================
+  async function requestTranslation(text) {
+    const clean = (text || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return '';
+    if (localTranslationCache.has(clean)) return localTranslationCache.get(clean);
+    if (pendingTranslations.has(clean)) return pendingTranslations.get(clean);
+
+    const promise = (async () => {
+      try {
+        const res = await chrome.runtime.sendMessage({
+          type: 'TRANSLATE_TEXT',
+          text: clean
+        });
+        if (res?.ok && res.translated) {
+          localTranslationCache.set(clean, res.translated);
+          return res.translated;
+        }
+        if (res?.error) {
+          showError(res.error);
+        }
+        return null;
+      } catch (err) {
+        const msg = err?.message || String(err);
+        if (/context invalidated/i.test(msg)) {
+          showError('插件已更新，请刷新当前页面后重试');
+        } else {
+          showError(`翻译通信失败：${msg}`);
+        }
+        return null;
+      } finally {
+        pendingTranslations.delete(clean);
+      }
+    })();
+
+    pendingTranslations.set(clean, promise);
+    return promise;
+  }
+
+  function prefetchUpcomingCues(currentIdx) {
+    for (let i = 1; i <= 5; i++) {
+      const next = interceptedCues[currentIdx + i];
+      if (next && !localTranslationCache.has(next.text) && !pendingTranslations.has(next.text)) {
+        requestTranslation(next.text);
+      }
+    }
+  }
+
+  // ================= 活跃视频检测（适配 YouTube / Shorts / X 信息流） =================
+  function pickBestVideo() {
+    const videos = Array.from(document.querySelectorAll('video'));
+    if (videos.length === 0) return null;
+
+    const vh = window.innerHeight;
+    const vw = window.innerWidth;
+    let best = null;
+    let bestScore = -1;
+
+    for (const v of videos) {
+      const rect = v.getBoundingClientRect();
+      const visW = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
+      const visH = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
+      const visibleArea = visW * visH;
+      if (visibleArea === 0) continue;
+
+      const playingBoost = !v.paused && !v.ended ? 4 : 1;
+      const unmutedBoost = !v.muted ? 3 : 1;
+      const score = visibleArea * playingBoost * unmutedBoost;
+      if (score > bestScore) {
+        bestScore = score;
+        best = v;
+      }
+    }
+    return best || videos[0];
+  }
+
+  function ensureNativeTracksReadable(video) {
+    if (!video || !video.textTracks || video.textTracks.length === 0) return;
+    let hasActiveMode = false;
+    for (let i = 0; i < video.textTracks.length; i++) {
+      if (video.textTracks[i].mode === 'showing' || video.textTracks[i].mode === 'hidden') {
+        hasActiveMode = true;
+        break;
+      }
+    }
+    if (!hasActiveMode) {
+      for (let i = 0; i < video.textTracks.length; i++) {
+        const track = video.textTracks[i];
+        if (!track.kind || track.kind === 'captions' || track.kind === 'subtitles') {
+          try {
+            track.mode = 'hidden';
+          } catch (_) {}
+          break;
+        }
+      }
+    }
+  }
+
+  function getNativeTrackText(video) {
+    if (!video || !video.textTracks) return '';
+    for (let i = 0; i < video.textTracks.length; i++) {
+      const track = video.textTracks[i];
+      if (track.mode === 'disabled') continue;
+      if (track.activeCues && track.activeCues.length > 0) {
+        const texts = [];
+        for (let j = 0; j < track.activeCues.length; j++) {
+          const t = (track.activeCues[j].text || '').replace(/<[^>]+>/g, '').trim();
+          if (t) texts.push(t);
+        }
+        if (texts.length > 0) return texts.join(' ');
+      }
+    }
+    return '';
+  }
+
+  function getXPlayerRoot(video) {
+    if (!IS_X) return null;
+    if (video && typeof video.closest === 'function') {
+      return video.closest('[data-testid="videoComponent"], [data-testid="videoPlayer"]');
+    }
+    return document.querySelector('[data-testid="videoComponent"], [data-testid="videoPlayer"]');
+  }
+
+  function findXCaptionButton(videoOrPlayer) {
+    if (!IS_X) return null;
+    const root =
+      videoOrPlayer?.tagName === 'VIDEO'
+        ? getXPlayerRoot(videoOrPlayer)
+        : videoOrPlayer || getXPlayerRoot(pickBestVideo());
+    if (!root) return null;
+
+    const buttons = root.querySelectorAll('button:not([data-vt-player-btn="1"])');
+    for (const btn of buttons) {
+      const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''} ${btn.getAttribute('data-testid') || ''}`.trim();
+      const text = (btn.textContent || '').trim();
+      if (/closed\s*caption|captions?|subtitles?|隐藏式字幕|字幕/i.test(label) || /^cc$/i.test(text)) {
+        return btn;
+      }
+    }
+    return null;
+  }
+
+  function isXCaptionButtonOn(ccBtn) {
+    if (!ccBtn) return false;
+    if (ccBtn.getAttribute('aria-pressed') === 'true') return true;
+    const label = `${ccBtn.getAttribute('aria-label') || ''} ${ccBtn.getAttribute('title') || ''}`;
+    return /turn\s*off|hide|disable|关闭|隐藏/i.test(label);
+  }
+
+  function getXDomCaptionText(video) {
+    if (!IS_X) return '';
+    const root = getXPlayerRoot(video);
+    if (!root) return '';
+    const candidates = root.querySelectorAll(
+      '[data-testid*="caption"], [data-testid*="subtitle"], [aria-live="polite"], [aria-live="assertive"]'
+    );
+    const parts = [];
+    for (const el of candidates) {
+      if (el.closest('#videotrans-overlay') || el.closest('button') || el.closest('[role="slider"]')) continue;
+      const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!t || /^\d+:\d+(\s*\/\s*\d+:\d+)?$/.test(t)) continue;
+      if (!parts.includes(t)) parts.push(t);
+    }
+    return parts.join(' ').trim();
+  }
+
+  function hasXNativeSubtitles(video) {
+    if (!IS_X) return false;
+    const v = video || pickBestVideo();
+    return (
+      interceptedCues.length > 0 ||
+      Boolean(v?.textTracks && v.textTracks.length > 0) ||
+      Boolean(findXCaptionButton(v)) ||
+      Boolean(getXDomCaptionText(v))
+    );
+  }
+
+  function getYouTubeDomCaptionText() {
+    if (!IS_YOUTUBE) return '';
+    const segments = document.querySelectorAll('.ytp-caption-segment');
+    if (!segments || segments.length === 0) return '';
+    return Array.from(segments)
+      .map(el => (el.textContent || '').trim())
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  async function syncSubtitles() {
+    if (!settings.enabled || settings.mode === 'audio' || audioCapturing) return;
+
+    const video = pickBestVideo();
+    if (!video) return;
+    bindVideoPauseGuard(video);
+
+    if (activeVideo && activeVideo !== video) {
+      toggleNativeCaptionsHidden(false, activeVideo);
+      lastRenderedOrig = '';
+      lastDisplayedZh = '';
+      stopDubbing(true);
+      if (IS_X) {
+        const src = resolvePretranscribeSource(video);
+        interceptedCues = (src && pretranscribedCache.get(src.cacheKey)) || [];
+      }
+    }
+    activeVideo = video;
+
+    if (IS_X) {
+      ensureNativeTracksReadable(video);
+    }
+
+    const now = video.currentTime;
+    let currentText = '';
+    let matchedIdx = -1;
+    let sourceLabel = IS_YOUTUBE ? 'YouTube 原生字幕 · 双语' : IS_X ? 'X 原生字幕 · 双语' : '原生字幕 · 双语';
+
+    if (interceptedCues.length > 0) {
+      for (let i = 0; i < interceptedCues.length; i++) {
+        const cue = interceptedCues[i];
+        if (now >= cue.start - 0.15 && now <= cue.end + 0.15) {
+          currentText = cue.text;
+          matchedIdx = i;
+          break;
+        }
+      }
+    }
+
+    if (!currentText) {
+      currentText = getNativeTrackText(video);
+    }
+
+    if (!currentText && IS_YOUTUBE) {
+      currentText = getYouTubeDomCaptionText();
+      if (currentText) sourceLabel = 'YouTube 实时字幕 · 双语';
+    }
+
+    if (!currentText && IS_X) {
+      currentText = getXDomCaptionText(video);
+      if (currentText) sourceLabel = 'X 实时字幕 · 双语';
+    }
+
+    if (!currentText) {
+      if (lastRenderedOrig) {
+        lastRenderedOrig = '';
+        hideSubtitle();
+      }
+      return;
+    }
+
+    currentText = currentText.replace(/\s+/g, ' ').trim();
+    if (!currentText) return;
+
+    if (currentText === lastRenderedOrig) return;
+    lastRenderedOrig = currentText;
+
+    if (matchedIdx >= 0) {
+      prefetchUpcomingCues(matchedIdx);
+    }
+
+    const cached = localTranslationCache.get(currentText);
+    if (cached) {
+      lastDisplayedZh = cached;
+      showSubtitle(cached, currentText, sourceLabel, 0, true);
+      return;
+    }
+
+    // 等待译文期间不显示任何“翻译中”占位字样，避免干扰阅读；已有译文时先保持上一句显示，双语模式同步更新原文
+    if (lastDisplayedZh && origEl && settings.displayMode !== 'zh_only') {
+      origEl.textContent = currentText;
+    }
+
+    const translated = await requestTranslation(currentText);
+    if (translated) {
+      const needsImmediateDisplay = !lastDisplayedZh || !zhEl || !zhEl.textContent;
+      if (lastRenderedOrig === currentText || needsImmediateDisplay) {
+        lastDisplayedZh = translated;
+        showSubtitle(translated, currentText, sourceLabel, 0, lastRenderedOrig === currentText);
+      }
+    }
+  }
+
+  setInterval(syncSubtitles, 200);
+
+  // ================= 网页图片翻译（悬停「译图」按钮 + 右键菜单 + 结果浮窗） =================
+  let imgHoverBtn = null;
+  let imgCardEl = null;
+  let hoveredImgSrc = '';
+  let hideImgBtnTimer = null;
+
+  function ensureImageUI() {
+    if (!imgHoverBtn) {
+      imgHoverBtn = document.createElement('button');
+      imgHoverBtn.id = 'videotrans-img-btn';
+      imgHoverBtn.textContent = '译图';
+      imgHoverBtn.title = '使用 VideoTrans 翻译图片中的文字';
+      document.body.appendChild(imgHoverBtn);
+
+      imgHoverBtn.addEventListener('mouseenter', () => {
+        if (hideImgBtnTimer) clearTimeout(hideImgBtnTimer);
+      });
+      imgHoverBtn.addEventListener('mouseleave', () => {
+        hideImgBtnTimer = setTimeout(() => {
+          imgHoverBtn.style.display = 'none';
+        }, 250);
+      });
+      imgHoverBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (hoveredImgSrc) {
+          runImageTranslation(hoveredImgSrc);
+        }
+      });
+    }
+
+    if (!imgCardEl) {
+      imgCardEl = document.createElement('div');
+      imgCardEl.id = 'videotrans-img-card';
+      imgCardEl.innerHTML = `
+        <div class="vt-card-header">
+          <span class="vt-card-title">VideoTrans 图片翻译</span>
+          <div class="vt-card-actions">
+            <button class="vt-card-btn" id="vt-img-copy">复制译文</button>
+            <button class="vt-card-btn" id="vt-img-close">关闭</button>
+          </div>
+        </div>
+        <div class="vt-card-body" id="vt-img-body"></div>
+      `;
+      document.body.appendChild(imgCardEl);
+
+      enableDragging(imgCardEl, imgCardEl.querySelector('.vt-card-header'));
+      imgCardEl.querySelector('#vt-img-close').addEventListener('click', () => {
+        imgCardEl.classList.remove('vt-open');
+      });
+      imgCardEl.querySelector('#vt-img-copy').addEventListener('click', () => {
+        const zhNode = imgCardEl.querySelector('.vt-card-zh');
+        if (zhNode && zhNode.textContent) {
+          navigator.clipboard.writeText(zhNode.textContent).catch(() => {});
+          const btn = imgCardEl.querySelector('#vt-img-copy');
+          btn.textContent = '已复制';
+          setTimeout(() => { btn.textContent = '复制译文'; }, 1400);
+        }
+      });
+    }
+  }
+
+  function escapeHtml(str) {
+    return (str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  async function runImageTranslation(srcUrl) {
+    ensureImageUI();
+    const bodyEl = imgCardEl.querySelector('#vt-img-body');
+    bodyEl.innerHTML = '<div class="vt-card-zh">正在识别图片文字并翻译为中文…</div>';
+    imgCardEl.classList.add('vt-open');
+
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: 'TRANSLATE_IMAGE',
+        srcUrl
+      });
+      if (!res?.ok) {
+        bodyEl.innerHTML = `<div class="vt-card-error">${escapeHtml(res?.error || '图片翻译失败')}</div>`;
+        return;
+      }
+      const origBlock = res.original
+        ? `<div class="vt-card-section-title">识别原文</div><div class="vt-card-orig">${escapeHtml(res.original)}</div>`
+        : '';
+      bodyEl.innerHTML = `
+        <div class="vt-card-section-title">中文译文</div>
+        <div class="vt-card-zh">${escapeHtml(res.translated || '无译文')}</div>
+        ${origBlock}
+        <div class="vt-card-engine">引擎：${escapeHtml(res.engine || '默认')}</div>
+      `;
+    } catch (err) {
+      bodyEl.innerHTML = `<div class="vt-card-error">请求异常：${escapeHtml(err.message || String(err))}</div>`;
+    }
+  }
+
+  // 鼠标悬停在大图上时，在右上角显示轻量「译图」按钮
+  document.addEventListener('mouseover', (e) => {
+    if (!settings.imageTranslateHover) return;
+    const img = e.target?.tagName === 'IMG' ? e.target : null;
+    if (!img) return;
+    const rect = img.getBoundingClientRect();
+    if (rect.width < 120 || rect.height < 120) return;
+    const src = img.currentSrc || img.src;
+    if (!src) return;
+
+    ensureImageUI();
+    if (hideImgBtnTimer) clearTimeout(hideImgBtnTimer);
+    hoveredImgSrc = src;
+    imgHoverBtn.style.left = `${Math.min(window.innerWidth - 68, Math.max(8, rect.right - 56))}px`;
+    imgHoverBtn.style.top = `${Math.min(window.innerHeight - 36, Math.max(8, rect.top + 8))}px`;
+    imgHoverBtn.style.display = 'block';
+  });
+
+  document.addEventListener('mouseout', (e) => {
+    if (!imgHoverBtn || e.target?.tagName !== 'IMG') return;
+    hideImgBtnTimer = setTimeout(() => {
+      imgHoverBtn.style.display = 'none';
+    }, 350);
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && imgCardEl?.classList.contains('vt-open')) {
+      imgCardEl.classList.remove('vt-open');
+    }
+  });
+
+  // ================= 事件与消息监听 =================
+
+  const discoveredVideosByPoster = new Map();
+  const discoveredVideosByTweetId = new Map();
+  const recentXHlsUrls = [];
+  const pretranscribedCache = new Map();
+  let isPretranscribing = false;
+
+  function stripQuery(u) {
+    if (!u || typeof u !== 'string') return '';
+    const idx = u.indexOf('?');
+    return idx >= 0 ? u.slice(0, idx) : u;
+  }
+
+  function recordDiscoveredVideoSources(items) {
+    if (!Array.isArray(items)) return;
+    for (const item of items) {
+      if (!item || (!item.mp4Url && !item.hlsUrl)) continue;
+      if (item.posterBase) {
+        discoveredVideosByPoster.set(item.posterBase, item);
+      }
+      if (item.tweetId) {
+        discoveredVideosByTweetId.set(item.tweetId, item);
+      }
+      if (item.hlsUrl && !item.posterBase && !item.tweetId) {
+        if (!recentXHlsUrls.includes(item.hlsUrl)) {
+          recentXHlsUrls.push(item.hlsUrl);
+          if (recentXHlsUrls.length > 10) recentXHlsUrls.shift();
+        }
+      }
+    }
+  }
+
+  function resolvePretranscribeSource(video) {
+    if (!video) return null;
+    const dur = Number(video.duration);
+    // 直播（Infinity）或超过 4 分钟的长视频不走整段预转写，直接走低延迟实时切分
+    if (dur === Infinity || (Number.isFinite(dur) && dur > 240)) {
+      return null;
+    }
+
+    const directSrc = video.currentSrc || video.src || '';
+    if (
+      directSrc &&
+      /^https?:\/\//i.test(directSrc) &&
+      !directSrc.startsWith('blob:') &&
+      /\.(mp4|m4a|webm|mp3|ogg|wav|mov)(\?|$|#)/i.test(directSrc)
+    ) {
+      return {
+        cacheKey: stripQuery(directSrc),
+        mp4Url: directSrc,
+        hlsUrl: '',
+        durationSec: Number.isFinite(dur) ? dur : 0
+      };
+    }
+
+    if (IS_X) {
+      // 1. 通过 video.poster 或播放器内封面图匹配 GraphQL 拦截到的视频源
+      const posterCandidates = [];
+      if (video.poster) posterCandidates.push(stripQuery(video.poster));
+      const playerRoot = getXPlayerRoot(video);
+      if (playerRoot) {
+        playerRoot.querySelectorAll('img[src]').forEach((img) => {
+          const s = stripQuery(img.currentSrc || img.src || '');
+          if (s.includes('twimg.com')) posterCandidates.push(s);
+        });
+      }
+      for (const p of posterCandidates) {
+        const hit = discoveredVideosByPoster.get(p);
+        if (hit) {
+          if (hit.durationMs && hit.durationMs > 240000) return null;
+          return {
+            cacheKey: hit.mp4Url || hit.hlsUrl,
+            mp4Url: hit.mp4Url || '',
+            hlsUrl: hit.hlsUrl || '',
+            durationSec: hit.durationMs ? hit.durationMs / 1000 : (Number.isFinite(dur) ? dur : 0)
+          };
+        }
+      }
+
+      // 2. 通过所在推文的 /status/<tweetId> 匹配
+      const article = video.closest('article');
+      if (article) {
+        const links = article.querySelectorAll('a[href*="/status/"]');
+        for (const a of links) {
+          const m = (a.getAttribute('href') || '').match(/\/status\/(\d{6,})/);
+          if (m && discoveredVideosByTweetId.has(m[1])) {
+            const hit = discoveredVideosByTweetId.get(m[1]);
+            if (hit.durationMs && hit.durationMs > 240000) return null;
+            return {
+              cacheKey: hit.mp4Url || hit.hlsUrl,
+              mp4Url: hit.mp4Url || '',
+              hlsUrl: hit.hlsUrl || '',
+              durationSec: hit.durationMs ? hit.durationMs / 1000 : (Number.isFinite(dur) ? dur : 0)
+            };
+          }
+        }
+      }
+
+      // 3. 推文详情页直接从 URL 提取 status ID
+      const pageMatch = location.pathname.match(/\/status\/(\d{6,})/);
+      if (pageMatch && discoveredVideosByTweetId.has(pageMatch[1])) {
+        const hit = discoveredVideosByTweetId.get(pageMatch[1]);
+        if (hit.durationMs && hit.durationMs > 240000) return null;
+        return {
+          cacheKey: hit.mp4Url || hit.hlsUrl,
+          mp4Url: hit.mp4Url || '',
+          hlsUrl: hit.hlsUrl || '',
+          durationSec: hit.durationMs ? hit.durationMs / 1000 : (Number.isFinite(dur) ? dur : 0)
+        };
+      }
+    }
+
+    return null;
+  }
+
+  function mergeInterceptedCues(existing, incoming) {
+    const map = new Map();
+    for (const c of existing) {
+      map.set(`${Math.round(c.start * 10)}|${c.text}`, c);
+    }
+    for (const c of incoming) {
+      const key = `${Math.round(c.start * 10)}|${c.text}`;
+      const prev = map.get(key);
+      if (!prev || c.end > prev.end) {
+        map.set(key, c);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.start - b.start);
+  }
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window || event.data?.source !== 'VIDEOTRANS_INJECTED') return;
+    if (event.data.type === 'SUBTITLE_TRACK_CAPTURED' && Array.isArray(event.data.cues)) {
+      if (event.data.replace || IS_YOUTUBE) {
+        interceptedCues = event.data.cues;
+      } else {
+        interceptedCues = mergeInterceptedCues(interceptedCues, event.data.cues);
+      }
+      lastRenderedOrig = '';
+      refreshPlayerButtonsState();
+    } else if (event.data.type === 'VIDEO_SOURCES_DISCOVERED' && Array.isArray(event.data.items)) {
+      recordDiscoveredVideoSources(event.data.items);
+    }
+  });
+
+  // 回放 document_start 阶段已拦截的字幕轨，避免错过首屏请求
+  window.postMessage({ source: 'VIDEOTRANS_CONTENT', type: 'REQUEST_BUFFERED_TRACKS' }, '*');
+
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    switch (message.type) {
+      case 'SETTINGS_UPDATED': {
+        const prevVoice = settings.ttsVoice;
+        settings = { ...settings, ...message.settings };
+        if (settings.ttsVoice !== prevVoice) {
+          cachedZhVoice = null;
+          lastSpokenText = '';
+          pickBestChineseVoice();
+        }
+        applyOverlayStyle();
+        sendResponse({ ok: true });
+        break;
+      }
+
+      case 'AUDIO_CAPTURE_STATE':
+        audioCapturing = Boolean(message.capturing);
+        if (audioCapturing) {
+          toggleYouTubeNativeCaptions(false);
+          showSubtitle('正在监听视频音频，检测到人声后自动翻译…', '', '音频实时识别中', 4000, false);
+        } else {
+          stopDubbing(true);
+          hideSubtitle();
+        }
+        sendResponse({ ok: true });
+        break;
+
+      case 'AUDIO_SUBTITLE':
+        if (settings.enabled) {
+          const label = IS_X ? 'X 音频实时识别 · 双语' : '音频实时识别 · 双语';
+          showSubtitle(message.translated, message.original, label, 7000, true);
+        }
+        sendResponse({ ok: true });
+        break;
+
+      case 'AUDIO_ERROR':
+        showError(`音频识别提示：${message.error}`);
+        sendResponse({ ok: true });
+        break;
+
+      case 'STOP_DIRECT_AUDIO_CAPTURE':
+        stopDirectAudioCapture(true);
+        sendResponse({ ok: true });
+        break;
+
+      case 'TRIGGER_IMAGE_TRANSLATE':
+        if (message.srcUrl) {
+          runImageTranslation(message.srcUrl);
+        }
+        sendResponse({ ok: true });
+        break;
+
+      case 'GET_PAGE_STATUS': {
+        const video = pickBestVideo();
+        const hasNativeTrack = Boolean(video?.textTracks && video.textTracks.length > 0);
+        const hasYtDomCap = Boolean(getYouTubeDomCaptionText());
+        const hasXCap = IS_X && hasXNativeSubtitles(video);
+        sendResponse({
+          ok: true,
+          site: IS_YOUTUBE ? 'YouTube' : IS_X ? 'X (Twitter)' : HOST,
+          hasVideo: Boolean(video),
+          hasSubtitles: interceptedCues.length > 0 || hasNativeTrack || hasYtDomCap || hasXCap,
+          cueCount: interceptedCues.length,
+          audioCapturing
+        });
+        break;
+      }
+
+      default:
+        break;
+    }
+    return false;
+  });
+
+  chrome.storage.sync.get(settings, (stored) => {
+    settings = { ...settings, ...stored };
+    cachedZhVoice = null;
+    pickBestChineseVoice();
+    applyOverlayStyle();
+    refreshPlayerButtonsState();
+  });
+
+  // ================= YouTube & X 播放器控制栏翻译按钮注入 =================
+  function buildPlayerIconBadge() {
+    const badge = document.createElement('span');
+    badge.className = 'vt-icon-badge';
+    const img = document.createElement('img');
+    img.className = 'vt-icon-img';
+    img.src = chrome.runtime.getURL('icons/icon48.png');
+    img.alt = '译';
+    img.draggable = false;
+    badge.appendChild(img);
+    return badge;
+  }
+
+  function refreshPlayerButtonsState() {
+    const btns = document.querySelectorAll('[data-vt-player-btn="1"]');
+    btns.forEach((btn) => {
+      const btnVideo = btn.__vtVideoEl || pickBestVideo();
+      const isOn = IS_X
+        ? (audioCapturing || (settings.enabled && hasXNativeSubtitles(btnVideo)))
+        : (settings.enabled || audioCapturing);
+      btn.classList.toggle('vt-player-active', isOn);
+      btn.classList.toggle('vt-player-capturing', audioCapturing);
+      btn.title = audioCapturing
+        ? 'VideoTrans：音频实时翻译中（点击停止）'
+        : isOn
+          ? 'VideoTrans：双语字幕翻译已开启（点击关闭）'
+          : 'VideoTrans：点击启动视频翻译';
+    });
+  }
+
+  // ================= 页面内直接音频捕获（方案一：低延迟短切分 VAD，点击播放器图标自动启动） =================
+  const DIRECT_RMS_THRESHOLD = 0.014;
+  const DIRECT_SILENCE_CUT_MS = 500;
+  const DIRECT_MAX_CHUNK_MS = 3200;
+  const DIRECT_MIN_SPEECH_MS = 450;
+
+  function computeDirectRms(dataArray) {
+    let sum = 0;
+    for (let i = 0; i < dataArray.length; i++) {
+      const normalized = (dataArray[i] - 128) / 128;
+      sum += normalized * normalized;
+    }
+    return Math.sqrt(sum / dataArray.length);
+  }
+
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const result = typeof reader.result === 'string' ? reader.result : '';
+        const idx = result.indexOf(',');
+        resolve(idx >= 0 ? result.slice(idx + 1) : '');
+      };
+      reader.onerror = () => reject(new Error('音频编码失败'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  async function uploadDirectAudioChunk(blob, mimeType) {
+    if (!directCaptureActive || !blob || blob.size < 1500) return;
+    try {
+      const base64 = await blobToBase64(blob);
+      if (!base64 || !directCaptureActive) return;
+      const res = await chrome.runtime.sendMessage({
+        type: 'ASR_AUDIO_CHUNK',
+        base64,
+        mimeType
+      });
+      if (res && !res.ok && res.error) {
+        showError(`音频识别提示：${res.error}`);
+      }
+    } catch (err) {
+      if (directCaptureActive) {
+        const msg = err?.message || String(err);
+        if (/context invalidated/i.test(msg)) {
+          stopDirectAudioCapture(false);
+          showError('插件已更新，请刷新当前页面后再点击翻译图标');
+        } else {
+          showError(`音频识别提示：${msg}`);
+        }
+      }
+    }
+  }
+
+  function startDirectSegmentRecorder() {
+    if (!directCaptureActive || !directCaptureState.stream) return false;
+    const liveTracks = directCaptureState.stream
+      .getAudioTracks()
+      .filter((t) => t.readyState === 'live');
+    if (liveTracks.length === 0) {
+      stopDirectAudioCapture(false);
+      return false;
+    }
+
+    directCaptureState.chunks = [];
+    directCaptureState.speechDetected = false;
+    directCaptureState.chunkStartTime = Date.now();
+    directCaptureState.lastSpeechTime = 0;
+
+    const candidates = [
+      'audio/webm;codecs=opus',
+      'audio/webm',
+      ''
+    ].filter((t) => !t || MediaRecorder.isTypeSupported(t));
+
+    let recorder = null;
+    let chosenMime = 'audio/webm';
+    for (const mime of candidates) {
+      try {
+        recorder = mime
+          ? new MediaRecorder(directCaptureState.stream, { mimeType: mime })
+          : new MediaRecorder(directCaptureState.stream);
+        chosenMime = recorder.mimeType || mime || 'audio/webm';
+        break;
+      } catch (_) {
+        recorder = null;
+      }
+    }
+    if (!recorder) {
+      stopDirectAudioCapture(false);
+      return false;
+    }
+
+    directCaptureState.recorder = recorder;
+
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) {
+        directCaptureState.chunks.push(ev.data);
+      }
+    };
+
+    recorder.onerror = () => {
+      if (directCaptureActive) {
+        stopDirectAudioCapture(false);
+      }
+    };
+
+    recorder.onstop = () => {
+      const hadSpeech = directCaptureState.speechDetected;
+      const duration = Date.now() - directCaptureState.chunkStartTime;
+      const blob = new Blob(directCaptureState.chunks, { type: chosenMime });
+      if (hadSpeech && duration >= DIRECT_MIN_SPEECH_MS) {
+        uploadDirectAudioChunk(blob, chosenMime);
+      }
+      if (directCaptureActive) {
+        startDirectSegmentRecorder();
+      }
+    };
+
+    try {
+      recorder.start(200);
+      return true;
+    } catch (_) {
+      recorder.onstop = null;
+      directCaptureState.recorder = null;
+      stopDirectAudioCapture(false);
+      return false;
+    }
+  }
+
+  function stopDirectAudioCapture(clearUi = false) {
+    const wasActive = directCaptureActive;
+    directCaptureActive = false;
+
+    if (directCaptureState.vadTimer) {
+      clearInterval(directCaptureState.vadTimer);
+      directCaptureState.vadTimer = null;
+    }
+
+    if (directCaptureState.recorder && directCaptureState.recorder.state !== 'inactive') {
+      try {
+        directCaptureState.recorder.onstop = null;
+        directCaptureState.recorder.stop();
+      } catch (_) {}
+    }
+    directCaptureState.recorder = null;
+
+    if (directCaptureState.stream) {
+      directCaptureState.stream.getTracks().forEach((t) => {
+        try { t.stop(); } catch (_) {}
+      });
+      directCaptureState.stream = null;
+    }
+
+    if (directCaptureState.rawStream) {
+      directCaptureState.rawStream.getTracks().forEach((t) => {
+        try { t.stop(); } catch (_) {}
+      });
+      directCaptureState.rawStream = null;
+    }
+
+    if (directCaptureState.audioCtx) {
+      try { directCaptureState.audioCtx.close(); } catch (_) {}
+      directCaptureState.audioCtx = null;
+    }
+    directCaptureState.analyser = null;
+
+    if (wasActive) {
+      audioCapturing = false;
+      if (clearUi) {
+        stopDubbing(true);
+        hideSubtitle();
+      }
+      refreshPlayerButtonsState();
+    }
+  }
+
+  async function safeSendMessage(payload) {
+    try {
+      return await chrome.runtime.sendMessage(payload);
+    } catch (err) {
+      const msg = err?.message || String(err);
+      return { ok: false, error: msg, invalidated: /context invalidated/i.test(msg) };
+    }
+  }
+
+  async function startDirectAudioCapture(video) {
+    if (!video) throw new Error('未检测到视频元素');
+
+    const checkRes = await safeSendMessage({ type: 'CHECK_ASR_CONFIG' });
+    if (checkRes && !checkRes.ok) {
+      const rawErr = checkRes.error || '请先配置语音识别 API Key 或本地 Whisper 服务';
+      const friendly = checkRes.invalidated || /context invalidated/i.test(rawErr)
+        ? '插件已更新，请刷新当前页面后再点击翻译图标'
+        : rawErr;
+      const cfgErr = new Error(friendly);
+      cfgErr.isConfigError = true;
+      throw cfgErr;
+    }
+
+    const captureFn = video.captureStream || video.mozCaptureStream;
+    if (typeof captureFn !== 'function') {
+      throw new Error('当前浏览器不支持直接捕获视频音频');
+    }
+
+    // 先取消静音并确保播放，否则 MSE 视频可能尚未挂载音频轨
+    if (video.muted) {
+      try { video.muted = false; } catch (_) {}
+    }
+    if (video.paused) {
+      try { await video.play(); } catch (_) {}
+    }
+
+    let rawStream = captureFn.call(video);
+    let audioTracks = rawStream ? rawStream.getAudioTracks() : [];
+    for (let i = 0; i < 5 && audioTracks.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 80));
+      rawStream = captureFn.call(video);
+      audioTracks = rawStream ? rawStream.getAudioTracks() : [];
+    }
+
+    if (audioTracks.length === 0) {
+      throw new Error('未能从视频元素获取音频轨');
+    }
+
+    stopDirectAudioCapture(false);
+
+    const audioOnlyStream = new MediaStream(audioTracks);
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume().catch(() => {});
+    }
+    const source = audioCtx.createMediaStreamSource(audioOnlyStream);
+    const analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 1024;
+    // 通过 WebAudio MediaStreamDestination 输出稳定恒定采样率音轨给 MediaRecorder，
+    // 避免 MSE/HLS 视频切换码率或暂停时 MediaRecorder 抛出 NotSupportedError
+    const dest = audioCtx.createMediaStreamDestination();
+    // 注意：captureStream 不静音原视频，切勿连接到 audioCtx.destination 以免回声
+    source.connect(analyser);
+    source.connect(dest);
+
+    directCaptureState.rawStream = audioOnlyStream;
+    directCaptureState.stream = dest.stream;
+    directCaptureState.audioCtx = audioCtx;
+    directCaptureState.analyser = analyser;
+    directCaptureActive = true;
+    audioCapturing = true;
+
+    const started = startDirectSegmentRecorder();
+    if (!started) {
+      throw new Error('音频录制器启动失败');
+    }
+
+    const dataArray = new Uint8Array(analyser.fftSize);
+    directCaptureState.vadTimer = setInterval(() => {
+      if (
+        !directCaptureActive ||
+        !directCaptureState.analyser ||
+        !directCaptureState.recorder ||
+        directCaptureState.recorder.state !== 'recording'
+      ) {
+        return;
+      }
+
+      directCaptureState.analyser.getByteTimeDomainData(dataArray);
+      const rms = computeDirectRms(dataArray);
+      const now = Date.now();
+
+      if (rms >= DIRECT_RMS_THRESHOLD) {
+        directCaptureState.speechDetected = true;
+        directCaptureState.lastSpeechTime = now;
+      }
+
+      const elapsed = now - directCaptureState.chunkStartTime;
+      const silenceAfterSpeech = directCaptureState.lastSpeechTime > 0 ? now - directCaptureState.lastSpeechTime : 0;
+
+      if (
+        (directCaptureState.speechDetected && silenceAfterSpeech >= DIRECT_SILENCE_CUT_MS) ||
+        elapsed >= DIRECT_MAX_CHUNK_MS
+      ) {
+        try {
+          directCaptureState.recorder.stop();
+        } catch (_) {}
+      }
+    }, 100);
+
+    toggleYouTubeNativeCaptions(false);
+    showSubtitle('已自动开启音频实时识别，检测到人声后自动翻译…', '', '音频实时识别中', 4000, false);
+    refreshPlayerButtonsState();
+  }
+
+  async function safeStorageSet(patch) {
+    try {
+      await chrome.storage.sync.set(patch);
+      return true;
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (/context invalidated/i.test(msg)) {
+        showError('插件已更新，请刷新当前页面后重试');
+      }
+      return false;
+    }
+  }
+
+  async function tryPretranscribeVideo(video) {
+    const source = resolvePretranscribeSource(video);
+    if (!source) return false;
+
+    // 若本视频已预转写过，直接秒级复用缓存字幕轨
+    const cachedCues = pretranscribedCache.get(source.cacheKey);
+    if (cachedCues && cachedCues.length > 0) {
+      activeVideo = video;
+      interceptedCues = cachedCues;
+      lastRenderedOrig = '';
+      lastDisplayedZh = '';
+      refreshPlayerButtonsState();
+      syncSubtitles();
+      return true;
+    }
+
+    if (isPretranscribing) return true;
+    isPretranscribing = true;
+    activeVideo = video;
+    showSubtitle('正在预转写整段视频以实现零延迟同步…', '', '极速预转写', 8000, false);
+
+    try {
+      const res = await safeSendMessage({
+        type: 'PRETRANSCRIBE_VIDEO',
+        mp4Url: source.mp4Url,
+        hlsUrl: source.hlsUrl,
+        currentTime: Number(video.currentTime) || 0
+      });
+
+      if (res?.ok && Array.isArray(res.cues) && res.cues.length > 0) {
+        if (res.translations && typeof res.translations === 'object') {
+          Object.entries(res.translations).forEach(([orig, zh]) => {
+            if (orig && zh) localTranslationCache.set(orig, zh);
+          });
+        }
+        pretranscribedCache.set(source.cacheKey, res.cues);
+        activeVideo = video;
+        interceptedCues = res.cues;
+        lastRenderedOrig = '';
+        lastDisplayedZh = '';
+        if (video.muted) {
+          try { video.muted = false; } catch (_) {}
+        }
+        if (video.paused) {
+          try { video.play(); } catch (_) {}
+        }
+        refreshPlayerButtonsState();
+        syncSubtitles();
+        return true;
+      }
+
+      if (res?.invalidated || /context invalidated/i.test(res?.error || '')) {
+        showError('插件已更新，请刷新当前页面后再点击翻译图标');
+        return true;
+      }
+      if (/API Key/i.test(res?.error || '')) {
+        showError(res.error);
+        return true;
+      }
+      return false;
+    } finally {
+      isPretranscribing = false;
+    }
+  }
+
+  async function startAutoAudioCapture(video) {
+    if (!settings.enabled) {
+      settings.enabled = true;
+      await safeStorageSet({ enabled: true });
+      applyOverlayStyle();
+    }
+
+    // 方案二优先：点播短视频先尝试后台预转写带精确时间戳，实现 0 延迟音画同步
+    const preOk = await tryPretranscribeVideo(video);
+    if (preOk) {
+      return;
+    }
+
+    // 方案一兜底：长视频、直播或无法预拉取的流，自动启用低延迟短切分实时音频识别
+    showSubtitle('正在启动低延迟音频实时翻译…', '', 'VideoTrans', 3000, false);
+
+    // 优先使用页面内 video.captureStream() 直接捕获（无需点击右上角图标授权）
+    try {
+      await startDirectAudioCapture(video);
+      return;
+    } catch (directErr) {
+      if (directErr?.isConfigError) {
+        showError(directErr.message);
+        refreshPlayerButtonsState();
+        return;
+      }
+    }
+
+    // 兜底：若遇到非 MSE 跨域直链视频无法 captureStream，则尝试 tabCapture
+    if (video && video.muted) {
+      try { video.muted = false; } catch (_) {}
+    }
+    if (video && video.paused) {
+      try { video.play(); } catch (_) {}
+    }
+
+    const res = await safeSendMessage({ type: 'START_AUDIO_CAPTURE' });
+    if (res?.ok) {
+      audioCapturing = true;
+    } else {
+      const errMsg = res?.error || '';
+      if (res?.invalidated || /context invalidated/i.test(errMsg)) {
+        showError('插件已更新，请刷新当前页面后再点击翻译图标');
+      } else if (/invoked|activeTab|permission/i.test(errMsg)) {
+        showError('该视频为跨域受限源，请点一次右上角 VideoTrans 图标开启标签页音频识别');
+      } else {
+        showError(errMsg || '启动音频识别失败，请检查语音识别 API 或本地 Whisper 服务');
+      }
+    }
+    refreshPlayerButtonsState();
+  }
+
+  function hasYouTubeNativeSubtitles(video) {
+    if (!IS_YOUTUBE) return false;
+    const ccBtn = document.querySelector('.ytp-subtitles-button');
+    const ccAvailable =
+      Boolean(ccBtn) &&
+      window.getComputedStyle(ccBtn).display !== 'none' &&
+      !ccBtn.disabled &&
+      ccBtn.getAttribute('aria-disabled') !== 'true';
+    return (
+      interceptedCues.length > 0 ||
+      Boolean(video?.textTracks && video.textTracks.length > 0) ||
+      Boolean(getYouTubeDomCaptionText()) ||
+      ccAvailable
+    );
+  }
+
+  async function handlePlayerButtonClick(e, videoEl) {
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (videoEl) {
+      activeVideo = videoEl;
+    }
+
+    // 如果正在音频识别，点击即停止（同时清理页面直采和后台 tabCapture）
+    if (audioCapturing || directCaptureActive) {
+      stopDirectAudioCapture(false);
+      await safeSendMessage({ type: 'STOP_AUDIO_CAPTURE' });
+      audioCapturing = false;
+      stopDubbing(true);
+      hideSubtitle();
+      refreshPlayerButtonsState();
+      return;
+    }
+
+    // YouTube：有原生字幕时一键开关双语字幕并自动打开 CC；无字幕时自动启动音频识别
+    if (IS_YOUTUBE) {
+      const v = videoEl || pickBestVideo();
+      if (!hasYouTubeNativeSubtitles(v)) {
+        await startAutoAudioCapture(v);
+        return;
+      }
+
+      settings.enabled = !settings.enabled;
+      await safeStorageSet({ enabled: settings.enabled });
+      applyOverlayStyle();
+
+      if (settings.enabled) {
+        const ccBtn = document.querySelector('.ytp-subtitles-button');
+        if (ccBtn && ccBtn.getAttribute('aria-pressed') === 'false') {
+          ccBtn.click();
+        }
+        showSubtitle('已开启 YouTube 双语字幕翻译', '', 'VideoTrans', 2000, false);
+      } else {
+        hideSubtitle();
+      }
+      refreshPlayerButtonsState();
+      return;
+    }
+
+    // X (Twitter)：优先检查是否有 CC 软字幕，有则直接翻译软字幕，绝不启动语音识别；无字幕则自动启动音频实时识别
+    if (IS_X) {
+      const v = videoEl || pickBestVideo();
+      const hasNative = hasXNativeSubtitles(v);
+      if (hasNative) {
+        const ccBtn = findXCaptionButton(v);
+        const ccOn = isXCaptionButtonOn(ccBtn);
+        const hasLiveText =
+          interceptedCues.length > 0 ||
+          Boolean(getNativeTrackText(v)) ||
+          Boolean(getXDomCaptionText(v));
+
+        // 若当前是开启状态但 X 原生 CC 还未点开且尚未拿到字幕，优先帮用户点开 CC 而不是关闭翻译
+        if (settings.enabled && ccBtn && !ccOn && !hasLiveText) {
+          ccBtn.click();
+          ensureNativeTracksReadable(v);
+          showSubtitle('已开启 X 软字幕双语翻译', '', 'VideoTrans', 2000, false);
+          refreshPlayerButtonsState();
+          return;
+        }
+
+        settings.enabled = !settings.enabled;
+        await chrome.storage.sync.set({ enabled: settings.enabled });
+        applyOverlayStyle();
+
+        if (settings.enabled) {
+          if (ccBtn && !ccOn) {
+            ccBtn.click();
+          }
+          ensureNativeTracksReadable(v);
+          showSubtitle('已开启 X 双语字幕翻译', '', 'VideoTrans', 2000, false);
+        } else {
+          hideSubtitle();
+        }
+        refreshPlayerButtonsState();
+        return;
+      }
+
+      // 无字幕 X 视频：自动开启页面内音频实时识别
+      await startAutoAudioCapture(v);
+    }
+  }
+
+  function createPlayerButton(className, videoEl) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = className;
+    btn.__vtVideoEl = videoEl || null;
+    btn.setAttribute('data-vt-player-btn', '1');
+    btn.setAttribute('aria-label', 'VideoTrans 视频翻译');
+    btn.appendChild(buildPlayerIconBadge());
+
+    // 阻止点击事件冒泡导致 X 暂停视频或跳转推文详情页
+    btn.addEventListener('mousedown', (e) => e.stopPropagation());
+    btn.addEventListener('pointerdown', (e) => e.stopPropagation());
+    btn.addEventListener('click', (e) => handlePlayerButtonClick(e, videoEl));
+    return btn;
+  }
+
+  function injectYouTubePlayerButton() {
+    if (!IS_YOUTUBE) return;
+    const rightControls = document.querySelector('.ytp-right-controls');
+    if (!rightControls || rightControls.querySelector('[data-vt-player-btn="1"]')) return;
+
+    const btn = createPlayerButton('ytp-button vt-yt-btn', document.querySelector('video'));
+    const settingsBtn = rightControls.querySelector('.ytp-settings-button');
+    if (settingsBtn && settingsBtn.parentElement === rightControls) {
+      rightControls.insertBefore(btn, settingsBtn);
+    } else {
+      rightControls.prepend(btn);
+    }
+    refreshPlayerButtonsState();
+  }
+
+  function findHorizontalInsertionTarget(anchorBtn, boundaryEl) {
+    let child = anchorBtn;
+    let parent = anchorBtn.parentElement;
+    while (parent && parent !== boundaryEl) {
+      const style = window.getComputedStyle(parent);
+      const isHorizontal =
+        (style.display.includes('flex') && style.flexDirection.startsWith('row')) ||
+        style.display.includes('grid');
+      if (isHorizontal && parent.children.length >= 2) {
+        return { container: parent, beforeNode: child };
+      }
+      child = parent;
+      parent = parent.parentElement;
+    }
+    return { container: anchorBtn.parentElement, beforeNode: anchorBtn };
+  }
+
+  function injectXPlayerButtons() {
+    if (!IS_X) return;
+    const players = document.querySelectorAll('[data-testid="videoComponent"], [data-testid="videoPlayer"]');
+    players.forEach((player) => {
+      if (player.querySelector('[data-vt-player-btn="1"]')) return;
+
+      // 在控制栏中定位设置齿轮或全屏按钮（兼容中英文界面）
+      const anchorBtn =
+        player.querySelector('button[aria-label*="Settings"], button[aria-label*="设置"], button[aria-label*="Playback settings"], button[aria-label*="播放设置"]') ||
+        player.querySelector('button[aria-label*="Full screen"], button[aria-label*="全屏"]');
+
+      if (!anchorBtn || !anchorBtn.parentElement) return;
+
+      const { container, beforeNode } = findHorizontalInsertionTarget(anchorBtn, player);
+      if (!container) return;
+
+      const videoEl = player.querySelector('video');
+      const btn = createPlayerButton('vt-x-player-btn', videoEl);
+      container.insertBefore(btn, beforeNode);
+      refreshPlayerButtonsState();
+    });
+  }
+
+  function scanAndInjectPlayerButtons() {
+    if (IS_YOUTUBE) injectYouTubePlayerButton();
+    if (IS_X) injectXPlayerButtons();
+  }
+
+  const playerObserver = new MutationObserver(() => {
+    scanAndInjectPlayerButtons();
+  });
+  if (document.body) {
+    playerObserver.observe(document.body, { childList: true, subtree: true });
+  }
+  setInterval(scanAndInjectPlayerButtons, 900);
+  scanAndInjectPlayerButtons();
+
+  chrome.runtime.onMessage.addListener((message) => {
+    if (message.type === 'SETTINGS_UPDATED' || message.type === 'AUDIO_CAPTURE_STATE') {
+      setTimeout(refreshPlayerButtonsState, 30);
+    }
+  });
+
+  let lastHref = location.href;
+  setInterval(() => {
+    if (location.href !== lastHref) {
+      lastHref = location.href;
+      stopDirectAudioCapture(false);
+      interceptedCues = [];
+      lastRenderedOrig = '';
+      stopDubbing(true);
+      hideSubtitle();
+      refreshPlayerButtonsState();
+    }
+  }, 800);
+})();

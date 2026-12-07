@@ -1,0 +1,860 @@
+// 默认配置
+const DEFAULT_SETTINGS = {
+  enabled: true,
+  mode: 'hybrid', // 'hybrid' | 'subtitle' | 'audio'
+  displayMode: 'bilingual', // 'bilingual' | 'zh_only'
+  fontSize: 18,
+  targetLang: 'zh-CN',
+  sourceLang: 'auto',
+  // 中文语音配音配置
+  ttsEnabled: false,
+  ttsVoice: 'auto',
+  ttsRate: 1.15,
+  duckVolume: 18, // 配音时原视频保留音量百分比 (0-60)
+  // 网页图片翻译配置
+  imageTranslateHover: true,
+  // 翻译引擎配置
+  translateProvider: 'free_google', // 'free_google' | 'openai_compat' | 'gemini'
+  translateApiUrl: 'https://api.deepseek.com/v1/chat/completions',
+  translateApiKey: '',
+  translateModel: 'deepseek-chat',
+  // 语音识别配置（无字幕音频捕获模式使用）
+  asrProvider: 'openai_compat',
+  asrApiUrl: 'https://api.groq.com/openai/v1/audio/transcriptions',
+  asrApiKey: '',
+  asrModel: 'whisper-large-v3-turbo'
+};
+
+// 内存翻译缓存
+const translationCache = new Map();
+const MAX_CACHE_SIZE = 1500;
+
+// 当前正在进行音频捕获的 Tab ID
+let activeCaptureTabId = null;
+
+function setCache(key, value) {
+  if (translationCache.size >= MAX_CACHE_SIZE) {
+    const firstKey = translationCache.keys().next().value;
+    translationCache.delete(firstKey);
+  }
+  translationCache.set(key, value);
+}
+
+async function getSettings() {
+  const stored = await chrome.storage.sync.get(DEFAULT_SETTINGS);
+  return { ...DEFAULT_SETTINGS, ...stored };
+}
+
+function registerContextMenus() {
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: 'videotrans-translate-image',
+      title: 'VideoTrans：翻译此图片为中文',
+      contexts: ['image']
+    });
+  });
+}
+
+chrome.runtime.onInstalled.addListener(async () => {
+  const existing = await chrome.storage.sync.get(null);
+  if (Object.keys(existing).length === 0) {
+    await chrome.storage.sync.set(DEFAULT_SETTINGS);
+  }
+  registerContextMenus();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  registerContextMenus();
+});
+
+// 右键点击图片触发图片翻译
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId === 'videotrans-translate-image' && info.srcUrl && tab?.id) {
+    chrome.tabs.sendMessage(tab.id, {
+      type: 'TRIGGER_IMAGE_TRANSLATE',
+      srcUrl: info.srcUrl
+    }).catch(() => {});
+  }
+});
+
+// ================= 文本翻译引擎 =================
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error('翻译请求超时，请检查网络连接或切换翻译引擎');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function translateWithFreeGoogle(text, targetLang = 'zh-CN') {
+  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(text)}`;
+  const res = await fetchWithTimeout(url, {}, 10000);
+  if (!res.ok) {
+    throw new Error(`免费翻译接口请求失败 (HTTP ${res.status})`);
+  }
+  const data = await res.json();
+  if (!Array.isArray(data) || !Array.isArray(data[0])) {
+    throw new Error('免费翻译返回格式异常');
+  }
+  return data[0].map(seg => seg[0]).join('').trim();
+}
+
+async function translateWithOpenAICompat(text, settings) {
+  if (!settings.translateApiKey && !settings.translateApiUrl.includes('localhost') && !settings.translateApiUrl.includes('127.0.0.1')) {
+    throw new Error('请先在插件设置中填写翻译 API Key');
+  }
+  const headers = { 'Content-Type': 'application/json' };
+  if (settings.translateApiKey) {
+    headers['Authorization'] = `Bearer ${settings.translateApiKey}`;
+  }
+  const res = await fetchWithTimeout(settings.translateApiUrl, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      model: settings.translateModel || 'gpt-4o-mini',
+      temperature: 0.2,
+      messages: [
+        {
+          role: 'system',
+          content: '你是专业双语翻译助手。将输入的文字准确、自然地翻译为简体中文。只输出译文本身，不要加任何解释、引号或前缀。'
+        },
+        { role: 'user', content: text }
+      ]
+    })
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`API 请求失败 (${res.status}): ${errText.slice(0, 120)}`);
+  }
+  const data = await res.json();
+  const translated = data?.choices?.[0]?.message?.content?.trim();
+  if (!translated) throw new Error('API 未返回有效译文');
+  return translated;
+}
+
+async function translateWithGemini(text, settings) {
+  if (!settings.translateApiKey) {
+    throw new Error('请先填写 Gemini API Key');
+  }
+  const model = settings.translateModel || 'gemini-2.0-flash';
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(settings.translateApiKey)}`;
+  const res = await fetchWithTimeout(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [
+        {
+          parts: [
+            {
+              text: `将以下内容翻译成自然流畅的简体中文，只输出译文，不要任何解释：\n${text}`
+            }
+          ]
+        }
+      ],
+      generationConfig: { temperature: 0.2 }
+    })
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Gemini API 失败 (${res.status}): ${errText.slice(0, 120)}`);
+  }
+  const data = await res.json();
+  const translated = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+  if (!translated) throw new Error('Gemini 未返回有效译文');
+  return translated;
+}
+
+async function translateText(text) {
+  const cleanText = (text || '').replace(/\s+/g, ' ').trim();
+  if (!cleanText) return '';
+
+  const chineseChars = (cleanText.match(/[\u4e00-\u9fa5]/g) || []).length;
+  if (chineseChars / cleanText.length > 0.65) {
+    return cleanText;
+  }
+
+  const settings = await getSettings();
+  const cacheKey = `${settings.translateProvider}:${settings.translateModel}:${cleanText}`;
+  if (translationCache.has(cacheKey)) {
+    return translationCache.get(cacheKey);
+  }
+
+  let result = '';
+  if (settings.translateProvider === 'openai_compat') {
+    result = await translateWithOpenAICompat(cleanText, settings);
+  } else if (settings.translateProvider === 'gemini') {
+    result = await translateWithGemini(cleanText, settings);
+  } else {
+    result = await translateWithFreeGoogle(cleanText, settings.targetLang);
+  }
+
+  setCache(cacheKey, result);
+  return result;
+}
+
+// ================= 网页图片翻译引擎（支持多模态直翻 + 免费 OCR 兜底） =================
+
+async function fetchImageAsBase64(imageUrl) {
+  if (imageUrl.startsWith('data:')) {
+    const match = imageUrl.match(/^data:([^;]+);base64,(.+)$/);
+    if (!match) throw new Error('不支持的 Data URL 图片格式');
+    return { mimeType: match[1], base64: match[2], dataUrl: imageUrl };
+  }
+  const res = await fetch(imageUrl);
+  if (!res.ok) throw new Error(`图片下载失败 (HTTP ${res.status})`);
+  const blob = await res.blob();
+  const mimeType = blob.type && blob.type.startsWith('image/') ? blob.type : 'image/jpeg';
+  const buffer = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+  }
+  const base64 = btoa(binary);
+  return { mimeType, base64, dataUrl: `data:${mimeType};base64,${base64}` };
+}
+
+async function translateImageWithGemini(imgData, settings) {
+  const model = settings.translateModel || 'gemini-2.0-flash';
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(settings.translateApiKey)}`;
+  const res = await fetchWithTimeout(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [
+        {
+          parts: [
+            {
+              text: '请识别这张图片中的所有文字，并将其准确、自然地翻译成简体中文。按以下 JSON 格式返回，不要输出额外解释：{"original":"提取的原文","translated":"简体中文译文"}。如果图片中没有文字，请将 original 设为空字符串。'
+            },
+            {
+              inline_data: {
+                mime_type: imgData.mimeType,
+                data: imgData.base64
+              }
+            }
+          ]
+        }
+      ],
+      generationConfig: { temperature: 0.1 }
+    })
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Gemini 视觉识别失败 (${res.status}): ${errText.slice(0, 120)}`);
+  }
+  const data = await res.json();
+  const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
+  return parseVisionJson(raw);
+}
+
+async function translateImageWithOpenAIVision(imgData, settings) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (settings.translateApiKey) {
+    headers['Authorization'] = `Bearer ${settings.translateApiKey}`;
+  }
+  const res = await fetchWithTimeout(settings.translateApiUrl, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      model: settings.translateModel,
+      temperature: 0.1,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: '请提取这张图片中的所有文字并翻译为简体中文。严格返回 JSON：{"original":"原文","translated":"中文译文"}，不要附加任何 markdown 代码块或解释。'
+            },
+            {
+              type: 'image_url',
+              image_url: { url: imgData.dataUrl }
+            }
+          ]
+        }
+      ]
+    })
+  });
+  if (!res.ok) {
+    throw new Error(`VISION_UNSUPPORTED:${res.status}`);
+  }
+  const data = await res.json();
+  const raw = data?.choices?.[0]?.message?.content?.trim() || '';
+  return parseVisionJson(raw);
+}
+
+function parseVisionJson(raw) {
+  const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+  try {
+    const parsed = JSON.parse(cleaned);
+    return {
+      original: (parsed.original || '').trim(),
+      translated: (parsed.translated || '').trim()
+    };
+  } catch (_) {
+    return { original: '', translated: cleaned };
+  }
+}
+
+async function ocrWithFreeSpace(imageUrl, imgData) {
+  const formData = new FormData();
+  formData.append('apikey', 'helloworld');
+  formData.append('OCREngine', '2'); // Engine 2 自动检测多语种并支持西文/数字/常用符号
+  formData.append('isOverlayRequired', 'false');
+
+  if (imageUrl && !imageUrl.startsWith('data:') && imageUrl.startsWith('http')) {
+    formData.append('url', imageUrl);
+  } else {
+    formData.append('base64Image', imgData.dataUrl);
+  }
+
+  const res = await fetch('https://api.ocr.space/parse/image', {
+    method: 'POST',
+    body: formData
+  });
+  if (!res.ok) {
+    throw new Error(`免费 OCR 服务请求失败 (HTTP ${res.status})`);
+  }
+  const data = await res.json();
+  if (data.IsErroredOnProcessing) {
+    const errMsg = Array.isArray(data.ErrorMessage) ? data.ErrorMessage.join('; ') : data.ErrorMessage;
+    throw new Error(`图片文字识别失败：${errMsg || '请尝试配置 Gemini / GPT-4o-mini 视觉模型'}`);
+  }
+  const text = (data.ParsedResults || [])
+    .map(r => r.ParsedText || '')
+    .join('\n')
+    .replace(/\r/g, '')
+    .trim();
+  return text;
+}
+
+async function translateImage(imageUrl) {
+  if (!imageUrl) throw new Error('无效的图片地址');
+  const settings = await getSettings();
+
+  // 1. 若用户配置了 Gemini API，优先用多模态直翻（速度快、支持中英日韩任意排版）
+  if (settings.translateProvider === 'gemini' && settings.translateApiKey) {
+    const imgData = await fetchImageAsBase64(imageUrl);
+    const res = await translateImageWithGemini(imgData, settings);
+    if (!res.original && !res.translated) {
+      throw new Error('未在图片中识别到文字');
+    }
+    return { ...res, engine: `Gemini Vision (${settings.translateModel})` };
+  }
+
+  // 2. 若用户配置了 OpenAI 兼容多模态模型（如 gpt-4o / gpt-4o-mini / qwen-vl），尝试视觉直翻；纯文本模型自动降级到 OCR + 翻译
+  if (settings.translateProvider === 'openai_compat' && settings.translateApiKey) {
+    const modelLower = (settings.translateModel || '').toLowerCase();
+    const likelyVision = /gpt-4o|gpt-4\.1|vision|vl|claude-3|gemini|llava/.test(modelLower);
+    if (likelyVision) {
+      try {
+        const imgData = await fetchImageAsBase64(imageUrl);
+        const res = await translateImageWithOpenAIVision(imgData, settings);
+        if (res.original || res.translated) {
+          return { ...res, engine: `Vision API (${settings.translateModel})` };
+        }
+      } catch (_) {
+        // 若接口不支持多模态，平滑回退到免费 OCR + 当前翻译引擎
+      }
+    }
+  }
+
+  // 3. 默认免费路线：免费 OCR 提取文字 + 当前文本翻译引擎
+  let imgData = null;
+  if (imageUrl.startsWith('data:')) {
+    imgData = await fetchImageAsBase64(imageUrl);
+  }
+  let original = '';
+  try {
+    original = await ocrWithFreeSpace(imageUrl, imgData);
+  } catch (err) {
+    // 若远端 URL 无法被 OCR 服务器直连（例如带鉴权的 X 图片），改为本地拉取 Base64 上传
+    if (!imgData) {
+      imgData = await fetchImageAsBase64(imageUrl);
+      original = await ocrWithFreeSpace('', imgData);
+    } else {
+      throw err;
+    }
+  }
+
+  if (!original) {
+    throw new Error('未在图片中检测到可识别文字（复杂艺术字或日韩竖排建议在设置中填入 Gemini Key）');
+  }
+
+  // 保留换行分段翻译
+  const lines = original.split('\n').map(l => l.trim()).filter(Boolean);
+  const joined = lines.join('\n');
+  const translated = await translateText(joined);
+
+  return {
+    original: joined,
+    translated,
+    engine: '免费 OCR + 翻译'
+  };
+}
+
+// ================= 直接音频分片 ASR（供 content.js 无权限弹窗一键捕获使用） =================
+
+async function checkAsrConfig() {
+  const settings = await getSettings();
+  const isLocalAsr =
+    settings.asrApiUrl.includes('localhost') || settings.asrApiUrl.includes('127.0.0.1');
+  if (!settings.asrApiKey && !isLocalAsr) {
+    throw new Error('音频识别模式需要配置语音识别 API Key（推荐免费 Groq Whisper Key，或填本地 Whisper 地址）');
+  }
+  return settings;
+}
+
+async function transcribeAudioChunk(base64, mimeType, tabId) {
+  const settings = await checkAsrConfig();
+  if (!base64) return { ok: true, original: '', translated: '' };
+
+  const binaryStr = atob(base64);
+  const bytes = new Uint8Array(binaryStr.length);
+  for (let i = 0; i < binaryStr.length; i++) {
+    bytes[i] = binaryStr.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: mimeType || 'audio/webm' });
+  if (blob.size < 1500) return { ok: true, original: '', translated: '' };
+
+  const formData = new FormData();
+  formData.append('file', blob, 'segment.webm');
+  formData.append('model', settings.asrModel || 'whisper-large-v3-turbo');
+  if (settings.sourceLang && settings.sourceLang !== 'auto') {
+    formData.append('language', settings.sourceLang);
+  }
+
+  const headers = {};
+  if (settings.asrApiKey) {
+    headers['Authorization'] = `Bearer ${settings.asrApiKey}`;
+  }
+
+  const res = await fetch(settings.asrApiUrl, {
+    method: 'POST',
+    headers,
+    body: formData
+  });
+
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => '');
+    throw new Error(`ASR HTTP ${res.status}: ${errBody.slice(0, 120)}`);
+  }
+
+  const data = await res.json();
+  const text = (data?.text || '').trim();
+  const hallucinations = ['Thank you.', 'Thanks for watching.', 'you', '字幕由', '请不吝点赞'];
+  if (!text || text.length <= 1 || hallucinations.includes(text)) {
+    return { ok: true, original: '', translated: '' };
+  }
+
+  const translated = await translateText(text);
+  if (tabId) {
+    chrome.tabs.sendMessage(tabId, {
+      type: 'AUDIO_SUBTITLE',
+      original: text,
+      translated
+    }).catch(() => {});
+  }
+  return { ok: true, original: text, translated };
+}
+
+// ================= 短视频整段预转写（方案二：带精确时间戳，实现 0 延迟音画同步） =================
+
+const MAX_PRETRANSCRIBE_BYTES = 23 * 1024 * 1024; // Groq Whisper 单文件上限 25MB，留 2MB 余量
+
+async function fetchDirectMediaBlob(url) {
+  const res = await fetchWithTimeout(url, {}, 30000);
+  if (!res.ok) throw new Error(`媒体拉取失败 (HTTP ${res.status})`);
+  const contentLen = Number(res.headers.get('content-length') || 0);
+  if (contentLen > MAX_PRETRANSCRIBE_BYTES) {
+    throw new Error('MEDIA_TOO_LARGE');
+  }
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength < 2000) throw new Error('媒体文件为空');
+  if (buf.byteLength > MAX_PRETRANSCRIBE_BYTES) {
+    throw new Error('MEDIA_TOO_LARGE');
+  }
+  const ct = (res.headers.get('content-type') || 'video/mp4').split(';')[0].trim();
+  let ext = 'mp4';
+  if (ct.includes('webm') || /\.webm(\?|$)/i.test(url)) ext = 'webm';
+  else if (ct.includes('m4a') || /\.m4a(\?|$)/i.test(url)) ext = 'm4a';
+  else if (ct.includes('mpeg') || /\.mp3(\?|$)/i.test(url)) ext = 'mp3';
+  else if (ct.includes('ogg') || /\.ogg(\?|$)/i.test(url)) ext = 'ogg';
+  else if (ct.includes('wav') || /\.wav(\?|$)/i.test(url)) ext = 'wav';
+  return { blob: new Blob([buf], { type: ct }), filename: `video.${ext}` };
+}
+
+async function fetchHlsAudioBlob(hlsUrl) {
+  const masterRes = await fetchWithTimeout(hlsUrl, {}, 15000);
+  if (!masterRes.ok) throw new Error(`HLS 列表拉取失败 (HTTP ${masterRes.status})`);
+  const masterText = await masterRes.text();
+
+  let mediaPlaylistUrl = hlsUrl;
+  let mediaPlaylistText = masterText;
+
+  // 若是 Master Playlist，优先挑选独立的 AUDIO-ONLY 音轨（体积远小于视频流）
+  if (!masterText.includes('#EXTINF')) {
+    const audioMatch = masterText.match(/#EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*URI="([^"]+)"/i);
+    if (audioMatch && audioMatch[1]) {
+      mediaPlaylistUrl = new URL(audioMatch[1], hlsUrl).href;
+    } else {
+      // 无独立音轨时，选带宽最低的变体流
+      const lines = masterText.split(/\r?\n/);
+      let lowestBw = Infinity;
+      let chosenUri = '';
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].startsWith('#EXT-X-STREAM-INF')) {
+          const bwMatch = lines[i].match(/BANDWIDTH=(\d+)/i);
+          const bw = bwMatch ? Number(bwMatch[1]) : Infinity;
+          const nextUri = (lines[i + 1] || '').trim();
+          if (nextUri && !nextUri.startsWith('#') && bw < lowestBw) {
+            lowestBw = bw;
+            chosenUri = nextUri;
+          }
+        }
+      }
+      if (!chosenUri) throw new Error('HLS 未找到可用媒体流');
+      mediaPlaylistUrl = new URL(chosenUri, hlsUrl).href;
+    }
+
+    const plRes = await fetchWithTimeout(mediaPlaylistUrl, {}, 15000);
+    if (!plRes.ok) throw new Error(`HLS 音轨拉取失败 (HTTP ${plRes.status})`);
+    mediaPlaylistText = await plRes.text();
+  }
+
+  const segmentUrls = [];
+  const mapMatch = mediaPlaylistText.match(/#EXT-X-MAP:[^\n]*URI="([^"]+)"/i);
+  const hasInitMap = Boolean(mapMatch && mapMatch[1]);
+  if (hasInitMap) {
+    segmentUrls.push(new URL(mapMatch[1], mediaPlaylistUrl).href);
+  }
+
+  for (const rawLine of mediaPlaylistText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    segmentUrls.push(new URL(line, mediaPlaylistUrl).href);
+  }
+
+  if (segmentUrls.length === 0 || segmentUrls.length > 160) {
+    throw new Error('HLS 分片数量超出预转写范围');
+  }
+
+  const buffers = new Array(segmentUrls.length);
+  let totalBytes = 0;
+  const CONCURRENCY = 6;
+  for (let i = 0; i < segmentUrls.length; i += CONCURRENCY) {
+    const batch = segmentUrls.slice(i, i + CONCURRENCY);
+    const results = await Promise.all(
+      batch.map(async (segUrl) => {
+        const r = await fetchWithTimeout(segUrl, {}, 15000);
+        if (!r.ok) throw new Error(`HLS 分片失败 (${r.status})`);
+        return r.arrayBuffer();
+      })
+    );
+    for (let j = 0; j < results.length; j++) {
+      totalBytes += results[j].byteLength;
+      if (totalBytes > MAX_PRETRANSCRIBE_BYTES) {
+        throw new Error('MEDIA_TOO_LARGE');
+      }
+      buffers[i + j] = results[j];
+    }
+  }
+
+  const lastUrl = segmentUrls[segmentUrls.length - 1] || '';
+  if (hasInitMap || /\.(m4s|mp4|m4a)(\?|$)/i.test(lastUrl)) {
+    return { blob: new Blob(buffers, { type: 'audio/mp4' }), filename: 'audio.m4a' };
+  }
+  if (/\.aac(\?|$)/i.test(lastUrl)) {
+    return { blob: new Blob(buffers, { type: 'audio/aac' }), filename: 'audio.aac' };
+  }
+  return { blob: new Blob(buffers, { type: 'video/mp2t' }), filename: 'audio.ts' };
+}
+
+async function pretranscribeVideo({ mp4Url, hlsUrl, currentTime = 0 }) {
+  const settings = await checkAsrConfig();
+  if (!mp4Url && !hlsUrl) {
+    throw new Error('未发现可预拉取的视频源');
+  }
+
+  let media = null;
+  // 优先用 HLS 纯音轨（如果可用，体积比带画面的 MP4 小 4-5 倍），失败再试最低码率 MP4
+  if (hlsUrl) {
+    try {
+      media = await fetchHlsAudioBlob(hlsUrl);
+    } catch (_) {
+      media = null;
+    }
+  }
+  if (!media && mp4Url) {
+    media = await fetchDirectMediaBlob(mp4Url);
+  }
+  if (!media) {
+    throw new Error('视频源无法预下载');
+  }
+
+  const formData = new FormData();
+  formData.append('file', media.blob, media.filename);
+  formData.append('model', settings.asrModel || 'whisper-large-v3-turbo');
+  formData.append('response_format', 'verbose_json');
+  if (settings.sourceLang && settings.sourceLang !== 'auto') {
+    formData.append('language', settings.sourceLang);
+  }
+
+  const headers = {};
+  if (settings.asrApiKey) {
+    headers['Authorization'] = `Bearer ${settings.asrApiKey}`;
+  }
+
+  const res = await fetchWithTimeout(
+    settings.asrApiUrl,
+    {
+      method: 'POST',
+      headers,
+      body: formData
+    },
+    45000
+  );
+
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => '');
+    throw new Error(`ASR HTTP ${res.status}: ${errBody.slice(0, 120)}`);
+  }
+
+  const data = await res.json();
+  const rawSegments = Array.isArray(data?.segments) ? data.segments : [];
+  const hallucinations = new Set(['Thank you.', 'Thanks for watching.', 'you', '字幕由', '请不吝点赞']);
+
+  const cues = [];
+  for (const seg of rawSegments) {
+    const text = (seg?.text || '').replace(/\s+/g, ' ').trim();
+    const start = Number(seg?.start);
+    const end = Number(seg?.end);
+    if (!text || text.length <= 1 || hallucinations.has(text)) continue;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+    cues.push({ start, end, text });
+  }
+
+  if (cues.length === 0) {
+    throw new Error('预转写未返回带时间戳的字幕段');
+  }
+
+  // 立即并行预翻译当前播放位置附近的 6 句，拿到结果瞬间即零延迟出中文字幕
+  let startIdx = cues.findIndex((c) => c.end >= currentTime - 0.5);
+  if (startIdx < 0) startIdx = 0;
+  const prioritySlice = cues.slice(startIdx, startIdx + 6);
+  const translations = {};
+  await Promise.all(
+    prioritySlice.map(async (cue) => {
+      try {
+        const zh = await translateText(cue.text);
+        if (zh) translations[cue.text] = zh;
+      } catch (_) {}
+    })
+  );
+
+  return { ok: true, cues, translations };
+}
+
+// ================= Offscreen 音频捕获管理 =================
+
+async function ensureOffscreenDocument() {
+  const existingContexts = await chrome.runtime.getContexts({
+    contextTypes: ['OFFSCREEN_DOCUMENT']
+  });
+  if (existingContexts.length > 0) return;
+
+  await chrome.offscreen.createDocument({
+    url: 'offscreen.html',
+    reasons: ['USER_MEDIA', 'AUDIO_PLAYBACK'],
+    justification: '捕获当前标签页视频音频流以进行实时语音识别与字幕翻译'
+  });
+}
+
+async function startTabAudioCapture(tabId) {
+  const settings = await getSettings();
+  const isLocalAsr = settings.asrApiUrl.includes('localhost') || settings.asrApiUrl.includes('127.0.0.1');
+  if (!settings.asrApiKey && !isLocalAsr) {
+    throw new Error('音频识别模式需要配置语音识别 API Key（推荐免费 Groq Whisper Key，或填本地 Whisper 地址）');
+  }
+
+  if (activeCaptureTabId !== null && activeCaptureTabId !== tabId) {
+    await stopTabAudioCapture();
+  }
+
+  await ensureOffscreenDocument();
+
+  const streamId = await new Promise((resolve, reject) => {
+    chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (id) => {
+      if (chrome.runtime.lastError || !id) {
+        reject(new Error(chrome.runtime.lastError?.message || '无法获取标签页音频流'));
+      } else {
+        resolve(id);
+      }
+    });
+  });
+
+  activeCaptureTabId = tabId;
+
+  const response = await chrome.runtime.sendMessage({
+    target: 'offscreen',
+    type: 'START_CAPTURE',
+    streamId,
+    tabId,
+    settings
+  });
+
+  if (response && !response.ok) {
+    activeCaptureTabId = null;
+    throw new Error(response.error || '启动音频捕获失败');
+  }
+
+  chrome.tabs.sendMessage(tabId, {
+    type: 'AUDIO_CAPTURE_STATE',
+    capturing: true
+  }).catch(() => {});
+
+  return { ok: true, tabId };
+}
+
+async function stopTabAudioCapture() {
+  const prevTabId = activeCaptureTabId;
+  activeCaptureTabId = null;
+
+  try {
+    await chrome.runtime.sendMessage({
+      target: 'offscreen',
+      type: 'STOP_CAPTURE'
+    });
+  } catch (_) {}
+
+  if (prevTabId !== null) {
+    chrome.tabs.sendMessage(prevTabId, {
+      type: 'AUDIO_CAPTURE_STATE',
+      capturing: false
+    }).catch(() => {});
+  }
+  return { ok: true };
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (tabId === activeCaptureTabId) {
+    stopTabAudioCapture();
+  }
+});
+
+// ================= 消息路由 =================
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.target === 'offscreen') return false;
+
+  (async () => {
+    try {
+      switch (message.type) {
+        case 'TRANSLATE_TEXT': {
+          const translated = await translateText(message.text);
+          sendResponse({ ok: true, translated });
+          break;
+        }
+
+        case 'TRANSLATE_IMAGE': {
+          const result = await translateImage(message.srcUrl);
+          sendResponse({ ok: true, ...result });
+          break;
+        }
+
+        case 'TEST_TRANSLATE': {
+          const translated = await translateText('Hello, welcome to VideoTrans bilingual subtitle extension.');
+          sendResponse({ ok: true, translated });
+          break;
+        }
+
+        case 'CHECK_ASR_CONFIG': {
+          await checkAsrConfig();
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'ASR_AUDIO_CHUNK': {
+          const tabId = message.tabId || sender.tab?.id;
+          const result = await transcribeAudioChunk(message.base64, message.mimeType, tabId);
+          sendResponse(result);
+          break;
+        }
+
+        case 'PRETRANSCRIBE_VIDEO': {
+          const result = await pretranscribeVideo({
+            mp4Url: message.mp4Url || '',
+            hlsUrl: message.hlsUrl || '',
+            currentTime: Number(message.currentTime) || 0
+          });
+          sendResponse(result);
+          break;
+        }
+
+        case 'START_AUDIO_CAPTURE': {
+          const tabId = message.tabId || sender.tab?.id;
+          if (!tabId) throw new Error('未找到目标标签页');
+          const result = await startTabAudioCapture(tabId);
+          sendResponse(result);
+          break;
+        }
+
+        case 'STOP_AUDIO_CAPTURE': {
+          const result = await stopTabAudioCapture();
+          sendResponse(result);
+          break;
+        }
+
+        case 'GET_CAPTURE_STATUS': {
+          sendResponse({ ok: true, activeCaptureTabId });
+          break;
+        }
+
+        case 'ASR_TRANSCRIPT': {
+          const { tabId, text } = message;
+          if (!tabId || !text) {
+            sendResponse({ ok: true });
+            break;
+          }
+          const translated = await translateText(text);
+          chrome.tabs.sendMessage(tabId, {
+            type: 'AUDIO_SUBTITLE',
+            original: text,
+            translated
+          }).catch(() => {});
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'ASR_ERROR': {
+          const { tabId, error } = message;
+          if (tabId) {
+            chrome.tabs.sendMessage(tabId, {
+              type: 'AUDIO_ERROR',
+              error
+            }).catch(() => {});
+          }
+          sendResponse({ ok: true });
+          break;
+        }
+
+        default:
+          sendResponse({ ok: false, error: '未知消息类型' });
+      }
+    } catch (err) {
+      sendResponse({ ok: false, error: err.message || String(err) });
+    }
+  })();
+
+  return true;
+});

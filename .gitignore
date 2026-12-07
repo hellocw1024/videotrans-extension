@@ -1,0 +1,14 @@
+# macOS
+.DS_Store
+
+# Python / Local Whisper ASR
+local_asr/.venv/
+local_asr/models/
+local_asr/__pycache__/
+**/__pycache__/
+*.py[cod]
+
+# Local env / secrets
+.env
+.env.*
+*.log
