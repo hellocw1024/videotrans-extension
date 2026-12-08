@@ -251,14 +251,46 @@ input[type="range"] {
   color: #e2e8f0;
 }
 
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 9px;
+}
+
+.preset-pill {
+  background: rgba(30, 41, 59, 0.9);
+  color: #cbd5e1;
+  border: 1px solid #334155;
+  border-radius: 999px;
+  padding: 3px 9px;
+  font-size: 11px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.preset-pill:hover {
+  border-color: #60a5fa;
+  color: #ffffff;
+}
+
+.preset-pill.active {
+  background: rgba(255, 88, 51, 0.2);
+  border-color: #ff5833;
+  color: #fed7aa;
+  font-weight: 600;
+}
+
 .actions-row {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   margin-top: 6px;
 }
 
 .actions-row .btn {
   flex: 1;
+  padding: 7px 6px;
+  font-size: 11.5px;
 }
 
 .tip-box {

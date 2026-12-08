@@ -80,26 +80,145 @@ video.vt-hide-native-cue::cue {
   pointer-events: none;
 }
 
-#videotrans-overlay .vt-badge {
-  position: absolute;
-  top: -22px;
-  left: 50%;
-  transform: translateX(-50%);
-  font-size: 11px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: rgba(24, 28, 36, 0.85);
-  color: #93c5fd;
-  border: 1px solid rgba(147, 197, 253, 0.3);
-  white-space: nowrap;
-  opacity: 0;
-  transition: opacity 0.2s ease;
-  pointer-events: none;
+/* ================= 4 套电影级字幕主题 ================= */
+
+/* 1. 电影无底黑描边（无背景块，彻底不遮挡画面） */
+#videotrans-overlay.vt-theme-cinema,
+#videotrans-overlay.vt-in-video.vt-theme-cinema {
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-color: transparent;
+  box-shadow: none;
 }
 
-#videotrans-overlay:hover .vt-badge,
-#videotrans-overlay.vt-show-badge .vt-badge {
+#videotrans-overlay.vt-theme-cinema .vt-zh {
+  color: #ffffff;
+  text-shadow:
+    -1.5px -1.5px 0 rgba(0, 0, 0, 0.92),
+     1.5px -1.5px 0 rgba(0, 0, 0, 0.92),
+    -1.5px  1.5px 0 rgba(0, 0, 0, 0.92),
+     1.5px  1.5px 0 rgba(0, 0, 0, 0.92),
+     0 2px 6px rgba(0, 0, 0, 0.95);
+}
+
+#videotrans-overlay.vt-theme-cinema .vt-orig {
+  color: rgba(241, 245, 249, 0.94);
+  text-shadow:
+    -1px -1px 0 rgba(0, 0, 0, 0.9),
+     1px -1px 0 rgba(0, 0, 0, 0.9),
+    -1px  1px 0 rgba(0, 0, 0, 0.9),
+     1px  1px 0 rgba(0, 0, 0, 0.9),
+     0 1px 4px rgba(0, 0, 0, 0.95);
+}
+
+/* 2. 磨砂玻璃卡片 */
+#videotrans-overlay.vt-theme-glass,
+#videotrans-overlay.vt-in-video.vt-theme-glass {
+  background: rgba(15, 23, 42, 0.64);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+}
+
+/* 3. 高对比影院黄字（无底强描边，浅色/雪地画面依然清晰） */
+#videotrans-overlay.vt-theme-yellow,
+#videotrans-overlay.vt-in-video.vt-theme-yellow {
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+#videotrans-overlay.vt-theme-yellow .vt-zh {
+  color: #fde047;
+  text-shadow:
+    -1.5px -1.5px 0 rgba(0, 0, 0, 0.95),
+     1.5px -1.5px 0 rgba(0, 0, 0, 0.95),
+    -1.5px  1.5px 0 rgba(0, 0, 0, 0.95),
+     1.5px  1.5px 0 rgba(0, 0, 0, 0.95),
+     0 2px 6px rgba(0, 0, 0, 0.95);
+}
+
+#videotrans-overlay.vt-theme-yellow .vt-orig {
+  color: #ffffff;
+  text-shadow:
+    -1px -1px 0 rgba(0, 0, 0, 0.92),
+     1px -1px 0 rgba(0, 0, 0, 0.92),
+    -1px  1px 0 rgba(0, 0, 0, 0.92),
+     1px  1px 0 rgba(0, 0, 0, 0.92);
+}
+
+/* ================= 视频内悬浮微控条（悬停字幕时自动显示） ================= */
+#videotrans-overlay .vt-mini-bar-wrap {
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  padding-bottom: 6px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.16s ease;
+  z-index: 5;
+}
+
+#videotrans-overlay:hover .vt-mini-bar-wrap,
+#videotrans-overlay .vt-mini-bar-wrap:hover {
   opacity: 1;
+  pointer-events: auto;
+}
+
+#videotrans-overlay .vt-mini-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  white-space: nowrap;
+}
+
+#videotrans-overlay .vt-mini-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: #e2e8f0;
+  font-size: 11px;
+  font-weight: 500;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  line-height: 1;
+  padding: 4px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+#videotrans-overlay .vt-mini-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+#videotrans-overlay .vt-mini-btn.vt-mini-on {
+  background: rgba(255, 88, 51, 0.88);
+  color: #ffffff;
+}
+
+#videotrans-overlay .vt-mini-sep {
+  width: 1px;
+  height: 11px;
+  background: rgba(148, 163, 184, 0.28);
+  margin: 0 1px;
+}
+
+#videotrans-overlay .vt-badge {
+  display: none;
 }
 
 #videotrans-overlay .vt-zh {

@@ -2,6 +2,7 @@ const DEFAULT_SETTINGS = {
   enabled: true,
   mode: 'hybrid',
   displayMode: 'bilingual',
+  subtitleTheme: 'netflix',
   fontSize: 18,
   targetLang: 'zh-CN',
   sourceLang: 'auto',
@@ -27,6 +28,7 @@ const els = {
   audioDesc: document.getElementById('audioDesc'),
   modeSelect: document.getElementById('modeSelect'),
   displayModeSelect: document.getElementById('displayModeSelect'),
+  subtitleThemeSelect: document.getElementById('subtitleThemeSelect'),
   fontSizeRange: document.getElementById('fontSizeRange'),
   fontSizeValue: document.getElementById('fontSizeValue'),
   ttsEnabledToggle: document.getElementById('ttsEnabledToggle'),
@@ -49,6 +51,7 @@ const els = {
   sourceLang: document.getElementById('sourceLang'),
   asrApiKey: document.getElementById('asrApiKey'),
   testTranslateBtn: document.getElementById('testTranslateBtn'),
+  testAsrBtn: document.getElementById('testAsrBtn'),
   saveSettingsBtn: document.getElementById('saveSettingsBtn'),
   statusMsg: document.getElementById('statusMsg')
 };
@@ -216,11 +219,76 @@ function updateAudioButtonUI() {
   }
 }
 
+const TRANSLATE_PRESETS = {
+  free_google: { provider: 'free_google', url: '', model: '' },
+  deepseek: {
+    provider: 'openai_compat',
+    url: 'https://api.deepseek.com/v1/chat/completions',
+    model: 'deepseek-chat'
+  },
+  gemini: {
+    provider: 'gemini',
+    url: '',
+    model: 'gemini-2.0-flash'
+  },
+  openai: {
+    provider: 'openai_compat',
+    url: 'https://api.openai.com/v1/chat/completions',
+    model: 'gpt-4o-mini'
+  },
+  ollama: {
+    provider: 'openai_compat',
+    url: 'http://127.0.0.1:11434/v1/chat/completions',
+    model: 'qwen2.5:7b'
+  }
+};
+
+const ASR_PRESETS = {
+  groq: {
+    url: 'https://api.groq.com/openai/v1/audio/transcriptions',
+    model: 'whisper-large-v3-turbo'
+  },
+  openai: {
+    url: 'https://api.openai.com/v1/audio/transcriptions',
+    model: 'whisper-1'
+  },
+  local: {
+    url: 'http://127.0.0.1:8765/v1/audio/transcriptions',
+    model: 'base'
+  }
+};
+
+function syncPresetHighlights() {
+  const tp = els.translateProvider.value;
+  const tUrl = (els.translateApiUrl.value || '').toLowerCase();
+  document.querySelectorAll('[data-translate-preset]').forEach((btn) => {
+    const key = btn.dataset.translatePreset;
+    const isActive =
+      (key === 'free_google' && tp === 'free_google') ||
+      (key === 'gemini' && tp === 'gemini') ||
+      (key === 'deepseek' && tp === 'openai_compat' && tUrl.includes('deepseek')) ||
+      (key === 'openai' && tp === 'openai_compat' && tUrl.includes('api.openai.com')) ||
+      (key === 'ollama' && tp === 'openai_compat' && (tUrl.includes('11434') || tUrl.includes('localhost')));
+    btn.classList.toggle('active', isActive);
+  });
+
+  const aUrl = (els.asrApiUrl.value || '').toLowerCase();
+  document.querySelectorAll('[data-asr-preset]').forEach((btn) => {
+    const key = btn.dataset.asrPreset;
+    const isActive =
+      (key === 'groq' && aUrl.includes('groq.com')) ||
+      (key === 'openai' && aUrl.includes('api.openai.com')) ||
+      (key === 'local' && (aUrl.includes('127.0.0.1') || aUrl.includes('localhost')));
+    btn.classList.toggle('active', isActive);
+  });
+}
+
 function collectSettings() {
   return {
     enabled: els.enabledToggle.checked,
     mode: els.modeSelect.value,
     displayMode: els.displayModeSelect.value,
+    subtitleTheme: els.subtitleThemeSelect.value || 'netflix',
     fontSize: Number(els.fontSizeRange.value) || 18,
     ttsEnabled: els.ttsEnabledToggle.checked,
     ttsVoice: els.ttsVoiceSelect.value || 'auto',
@@ -266,6 +334,7 @@ document.querySelectorAll('.tab').forEach((btn) => {
 els.enabledToggle.addEventListener('change', () => saveAndBroadcast(false));
 els.modeSelect.addEventListener('change', () => saveAndBroadcast(false));
 els.displayModeSelect.addEventListener('change', () => saveAndBroadcast(false));
+els.subtitleThemeSelect.addEventListener('change', () => saveAndBroadcast(false));
 els.imageHoverToggle.addEventListener('change', () => saveAndBroadcast(false));
 
 els.fontSizeRange.addEventListener('input', () => {
@@ -306,6 +375,42 @@ els.testTtsBtn.addEventListener('click', () => {
 
 els.translateProvider.addEventListener('change', () => {
   updateProviderVisibility();
+  syncPresetHighlights();
+});
+
+els.translateApiUrl.addEventListener('input', syncPresetHighlights);
+els.asrApiUrl.addEventListener('input', syncPresetHighlights);
+
+document.querySelectorAll('[data-translate-preset]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const preset = TRANSLATE_PRESETS[btn.dataset.translatePreset];
+    if (!preset) return;
+    els.translateProvider.value = preset.provider;
+    if (preset.url) els.translateApiUrl.value = preset.url;
+    if (preset.model) els.translateModel.value = preset.model;
+    updateProviderVisibility();
+    syncPresetHighlights();
+    saveAndBroadcast(false);
+    showStatus(`已应用「${btn.textContent}」翻译预设${preset.provider !== 'free_google' && !els.translateApiKey.value && btn.dataset.translatePreset !== 'ollama' ? '，请填入 API Key 后点击保存' : ''}`);
+    if (preset.provider !== 'free_google' && btn.dataset.translatePreset !== 'ollama') {
+      els.translateApiKey.focus();
+    }
+  });
+});
+
+document.querySelectorAll('[data-asr-preset]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const preset = ASR_PRESETS[btn.dataset.asrPreset];
+    if (!preset) return;
+    els.asrApiUrl.value = preset.url;
+    els.asrModel.value = preset.model;
+    syncPresetHighlights();
+    saveAndBroadcast(false);
+    showStatus(`已应用「${btn.textContent}」语音识别预设`);
+    if (btn.dataset.asrPreset !== 'local' && !els.asrApiKey.value) {
+      els.asrApiKey.focus();
+    }
+  });
 });
 
 els.saveSettingsBtn.addEventListener('click', () => saveAndBroadcast(true));
@@ -315,9 +420,25 @@ els.testTranslateBtn.addEventListener('click', async () => {
   showStatus('正在测试翻译连接…');
   const res = await chrome.runtime.sendMessage({ type: 'TEST_TRANSLATE' });
   if (res?.ok) {
-    showStatus(`连接成功：${res.translated}`);
+    showStatus(`翻译连通：${res.translated}`);
   } else {
-    showStatus(`测试失败：${res?.error || '未知错误'}`, true);
+    showStatus(`翻译测试失败：${res?.error || '未知错误'}`, true);
+  }
+});
+
+els.testAsrBtn.addEventListener('click', async () => {
+  await saveAndBroadcast(false);
+  showStatus('正在发送测试音频验证语音识别连接…');
+  els.testAsrBtn.disabled = true;
+  const res = await chrome.runtime.sendMessage({ type: 'TEST_ASR' }).catch((err) => ({
+    ok: false,
+    error: err?.message
+  }));
+  els.testAsrBtn.disabled = false;
+  if (res?.ok) {
+    showStatus(res.detail || `语音识别连通（耗时 ${res.latencyMs || 0}ms）`);
+  } else {
+    showStatus(`语音识别测试失败：${res?.error || '未知错误'}`, true);
   }
 });
 
@@ -358,6 +479,7 @@ async function init() {
   els.enabledToggle.checked = s.enabled;
   els.modeSelect.value = s.mode;
   els.displayModeSelect.value = s.displayMode;
+  els.subtitleThemeSelect.value = s.subtitleTheme || 'netflix';
   els.fontSizeRange.value = s.fontSize;
   els.fontSizeValue.textContent = `${s.fontSize}px`;
   els.ttsEnabledToggle.checked = Boolean(s.ttsEnabled);
@@ -383,6 +505,7 @@ async function init() {
 
   updateProviderVisibility();
   updateTtsVisibility();
+  syncPresetHighlights();
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab?.id) return;

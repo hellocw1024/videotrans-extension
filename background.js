@@ -3,6 +3,7 @@ const DEFAULT_SETTINGS = {
   enabled: true,
   mode: 'hybrid', // 'hybrid' | 'subtitle' | 'audio'
   displayMode: 'bilingual', // 'bilingual' | 'zh_only'
+  subtitleTheme: 'netflix', // 'netflix' | 'cinema' | 'glass' | 'yellow'
   fontSize: 18,
   targetLang: 'zh-CN',
   sourceLang: 'auto',
@@ -27,7 +28,101 @@ const DEFAULT_SETTINGS = {
 
 // 内存翻译缓存
 const translationCache = new Map();
-const MAX_CACHE_SIZE = 1500;
+const MAX_CACHE_SIZE = 2000;
+
+// ================= IndexedDB 持久化字幕缓存（保留最近 200 条视频） =================
+const IDB_NAME = 'VideoTransDB';
+const IDB_STORE = 'subtitles';
+const IDB_MAX_ENTRIES = 200;
+let idbPromise = null;
+
+function openSubtitlesDB() {
+  if (idbPromise) return idbPromise;
+  idbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_STORE)) {
+        const store = db.createObjectStore(IDB_STORE, { keyPath: 'key' });
+        store.createIndex('updatedAt', 'updatedAt', { unique: false });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => {
+      idbPromise = null;
+      reject(req.error || new Error('IndexedDB 打开失败'));
+    };
+  });
+  return idbPromise;
+}
+
+async function idbGetVideoSubs(key) {
+  if (!key) return null;
+  try {
+    const db = await openSubtitlesDB();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(key);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    });
+  } catch (_) {
+    return null;
+  }
+}
+
+async function idbPruneOldEntries(db) {
+  try {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_STORE);
+    const countReq = store.count();
+    countReq.onsuccess = () => {
+      const total = countReq.result || 0;
+      if (total <= IDB_MAX_ENTRIES) return;
+      let toDelete = total - IDB_MAX_ENTRIES;
+      const cursorReq = store.index('updatedAt').openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor && toDelete > 0) {
+          cursor.delete();
+          toDelete--;
+          cursor.continue();
+        }
+      };
+    };
+  } catch (_) {}
+}
+
+async function idbPutVideoSubs(key, cues, translations) {
+  if (!key) return false;
+  try {
+    const db = await openSubtitlesDB();
+    const existing = await idbGetVideoSubs(key);
+    const mergedCues = Array.isArray(cues) && cues.length > 0 ? cues : (existing?.cues || []);
+    const mergedTranslations = {
+      ...(existing?.translations || {}),
+      ...(translations && typeof translations === 'object' ? translations : {})
+    };
+    if (mergedCues.length === 0 && Object.keys(mergedTranslations).length === 0) {
+      return false;
+    }
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put({
+        key,
+        cues: mergedCues,
+        translations: mergedTranslations,
+        updatedAt: Date.now()
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    idbPruneOldEntries(db);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
 
 // 当前正在进行音频捕获的 Tab ID
 let activeCaptureTabId = null;
@@ -198,6 +293,198 @@ async function translateText(text) {
 
   setCache(cacheKey, result);
   return result;
+}
+
+// ================= 上下文批量字幕翻译（保持语境连贯 + 减少 90% 请求量） =================
+
+function parseBatchJsonArray(raw, expectedLen) {
+  if (!raw || typeof raw !== 'string') return null;
+  let cleaned = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
+  const firstBracket = cleaned.indexOf('[');
+  const lastBracket = cleaned.lastIndexOf(']');
+  if (firstBracket >= 0 && lastBracket > firstBracket) {
+    cleaned = cleaned.slice(firstBracket, lastBracket + 1);
+  }
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (Array.isArray(parsed) && parsed.length === expectedLen && parsed.every((item) => typeof item === 'string')) {
+      return parsed.map((s) => s.replace(/\s+/g, ' ').trim());
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function translateBatchWithOpenAI(lines, settings) {
+  if (!settings.translateApiKey && !settings.translateApiUrl.includes('localhost') && !settings.translateApiUrl.includes('127.0.0.1')) {
+    throw new Error('请先在插件设置中填写翻译 API Key');
+  }
+  const headers = { 'Content-Type': 'application/json' };
+  if (settings.translateApiKey) {
+    headers['Authorization'] = `Bearer ${settings.translateApiKey}`;
+  }
+  const res = await fetchWithTimeout(
+    settings.translateApiUrl,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: settings.translateModel || 'gpt-4o-mini',
+        temperature: 0.2,
+        messages: [
+          {
+            role: 'system',
+            content:
+              '你是专业影视双语字幕翻译专家。请结合整组字幕的上下文语境，将输入的 JSON 字符串数组逐条自然、口语化地翻译成简体中文，确保人称指代与专有名词前后一致。严格返回一个等长的 JSON 字符串数组，不要包含编号、解释或 markdown 代码块。'
+          },
+          { role: 'user', content: JSON.stringify(lines) }
+        ]
+      })
+    },
+    22000
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`API 批量翻译失败 (${res.status}): ${errText.slice(0, 120)}`);
+  }
+  const data = await res.json();
+  const raw = data?.choices?.[0]?.message?.content?.trim() || '';
+  return parseBatchJsonArray(raw, lines.length);
+}
+
+async function translateBatchWithGemini(lines, settings) {
+  if (!settings.translateApiKey) {
+    throw new Error('请先填写 Gemini API Key');
+  }
+  const model = settings.translateModel || 'gemini-2.0-flash';
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(settings.translateApiKey)}`;
+  const res = await fetchWithTimeout(
+    url,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              {
+                text: `你是专业影视字幕翻译。请结合上下文将以下 JSON 数组中的每条字幕自然流畅地翻译为简体中文，保持专有名词与代词一致。严格只返回一个等长的 JSON 字符串数组，不要任何 markdown 或解释：\n${JSON.stringify(lines)}`
+              }
+            ]
+          }
+        ],
+        generationConfig: { temperature: 0.2 }
+      })
+    },
+    22000
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Gemini 批量翻译失败 (${res.status}): ${errText.slice(0, 120)}`);
+  }
+  const data = await res.json();
+  const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
+  return parseBatchJsonArray(raw, lines.length);
+}
+
+async function translateBatchWithFreeGoogle(lines, targetLang = 'zh-CN') {
+  // 将短句按行合并一次翻译，既提供上下文又大幅减少请求次数
+  const joined = lines.join('\n');
+  if (joined.length > 1800) return null;
+  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(joined)}`;
+  const res = await fetchWithTimeout(url, {}, 12000);
+  if (!res.ok) {
+    throw new Error(`免费翻译接口请求失败 (HTTP ${res.status})`);
+  }
+  const data = await res.json();
+  if (!Array.isArray(data) || !Array.isArray(data[0])) return null;
+  const full = data[0].map((seg) => seg[0] || '').join('');
+  const parts = full.split(/\r?\n/).map((s) => s.trim());
+  if (parts.length === lines.length && parts.every(Boolean)) {
+    return parts;
+  }
+  return null;
+}
+
+async function translateBatch(rawTexts) {
+  if (!Array.isArray(rawTexts) || rawTexts.length === 0) return {};
+
+  const settings = await getSettings();
+  const resultMap = {};
+  const uncached = [];
+  const seenUncached = new Set();
+
+  for (const raw of rawTexts) {
+    const clean = (raw || '').replace(/\s+/g, ' ').trim();
+    if (!clean) continue;
+
+    const chineseChars = (clean.match(/[\u4e00-\u9fa5]/g) || []).length;
+    if (chineseChars / clean.length > 0.65) {
+      resultMap[clean] = clean;
+      continue;
+    }
+
+    const cacheKey = `${settings.translateProvider}:${settings.translateModel}:${clean}`;
+    if (translationCache.has(cacheKey)) {
+      resultMap[clean] = translationCache.get(cacheKey);
+      continue;
+    }
+
+    if (!seenUncached.has(clean)) {
+      seenUncached.add(clean);
+      uncached.push(clean);
+    }
+  }
+
+  if (uncached.length === 0) return resultMap;
+
+  const CHUNK_SIZE = settings.translateProvider === 'free_google' ? 8 : 15;
+  for (let i = 0; i < uncached.length; i += CHUNK_SIZE) {
+    const chunk = uncached.slice(i, i + CHUNK_SIZE);
+    let translatedList = null;
+
+    if (chunk.length > 1) {
+      try {
+        if (settings.translateProvider === 'openai_compat') {
+          translatedList = await translateBatchWithOpenAI(chunk, settings);
+        } else if (settings.translateProvider === 'gemini') {
+          translatedList = await translateBatchWithGemini(chunk, settings);
+        } else {
+          translatedList = await translateBatchWithFreeGoogle(chunk, settings.targetLang);
+        }
+      } catch (err) {
+        // 缺少 Key 等配置错误直接抛出；其他格式/网络波动降级逐条翻译
+        if (/API Key|请先填写/i.test(err?.message || '')) {
+          throw err;
+        }
+        translatedList = null;
+      }
+    }
+
+    if (translatedList && translatedList.length === chunk.length) {
+      for (let j = 0; j < chunk.length; j++) {
+        const orig = chunk[j];
+        const zh = translatedList[j];
+        if (zh) {
+          const cacheKey = `${settings.translateProvider}:${settings.translateModel}:${orig}`;
+          setCache(cacheKey, zh);
+          resultMap[orig] = zh;
+        }
+      }
+    } else {
+      // 平滑回退：逐条并发翻译（每批最多 4 并发）
+      for (let j = 0; j < chunk.length; j += 4) {
+        const sub = chunk.slice(j, j + 4);
+        await Promise.all(
+          sub.map(async (orig) => {
+            const zh = await translateText(orig);
+            if (zh) resultMap[orig] = zh;
+          })
+        );
+      }
+    }
+  }
+
+  return resultMap;
 }
 
 // ================= 网页图片翻译引擎（支持多模态直翻 + 免费 OCR 兜底） =================
@@ -580,7 +867,109 @@ async function fetchHlsAudioBlob(hlsUrl) {
   return { blob: new Blob(buffers, { type: 'video/mp2t' }), filename: 'audio.ts' };
 }
 
-async function pretranscribeVideo({ mp4Url, hlsUrl, currentTime = 0 }) {
+function createSilentWavBlob(durationSec = 0.35, sampleRate = 16000) {
+  const numSamples = Math.floor(sampleRate * durationSec);
+  const dataSize = numSamples * 2; // 16-bit mono PCM
+  const buf = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buf);
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataSize, true);
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+async function testAsrConnection() {
+  const settings = await checkAsrConfig();
+  const startedAt = Date.now();
+  const isLocal = settings.asrApiUrl.includes('localhost') || settings.asrApiUrl.includes('127.0.0.1');
+
+  if (isLocal && settings.asrApiUrl.includes('/v1/audio/transcriptions')) {
+    try {
+      const healthUrl = settings.asrApiUrl.replace('/v1/audio/transcriptions', '/health');
+      const healthRes = await fetchWithTimeout(healthUrl, {}, 5000);
+      if (healthRes.ok) {
+        const hData = await healthRes.json().catch(() => ({}));
+        const ms = Date.now() - startedAt;
+        return {
+          ok: true,
+          latencyMs: ms,
+          detail: `本地 Whisper 就绪（模型 ${hData.model || settings.asrModel}，耗时 ${ms}ms）`
+        };
+      }
+    } catch (_) {}
+  }
+
+  const wavBlob = createSilentWavBlob(0.35, 16000);
+  const formData = new FormData();
+  formData.append('file', wavBlob, 'ping.wav');
+  formData.append('model', settings.asrModel || 'whisper-large-v3-turbo');
+
+  const headers = {};
+  if (settings.asrApiKey) {
+    headers['Authorization'] = `Bearer ${settings.asrApiKey}`;
+  }
+
+  const res = await fetchWithTimeout(
+    settings.asrApiUrl,
+    {
+      method: 'POST',
+      headers,
+      body: formData
+    },
+    15000
+  );
+
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => '');
+    throw new Error(`语音识别连接失败 (HTTP ${res.status}): ${errBody.slice(0, 120)}`);
+  }
+
+  const ms = Date.now() - startedAt;
+  return {
+    ok: true,
+    latencyMs: ms,
+    detail: `语音识别连通（模型 ${settings.asrModel}，耗时 ${ms}ms）`
+  };
+}
+
+async function pretranscribeVideo({ mp4Url, hlsUrl, cacheKey = '', currentTime = 0 }) {
+  const effectiveKey = cacheKey || mp4Url || hlsUrl;
+
+  // 优先检查 IndexedDB 持久化缓存：命中则 0ms 秒出，零下载、零 API 消耗
+  if (effectiveKey) {
+    const cached = await idbGetVideoSubs(effectiveKey);
+    if (cached && Array.isArray(cached.cues) && cached.cues.length > 0) {
+      const translations = { ...(cached.translations || {}) };
+      let startIdx = cached.cues.findIndex((c) => c.end >= currentTime - 0.5);
+      if (startIdx < 0) startIdx = 0;
+      const missingSlice = cached.cues
+        .slice(startIdx, startIdx + 12)
+        .map((c) => c.text)
+        .filter((t) => !translations[t]);
+      if (missingSlice.length > 0) {
+        try {
+          const fresh = await translateBatch(missingSlice);
+          Object.assign(translations, fresh);
+          idbPutVideoSubs(effectiveKey, cached.cues, fresh);
+        } catch (_) {}
+      }
+      return { ok: true, cues: cached.cues, translations, fromCache: true };
+    }
+  }
+
   const settings = await checkAsrConfig();
   if (!mp4Url && !hlsUrl) {
     throw new Error('未发现可预拉取的视频源');
@@ -648,21 +1037,20 @@ async function pretranscribeVideo({ mp4Url, hlsUrl, currentTime = 0 }) {
     throw new Error('预转写未返回带时间戳的字幕段');
   }
 
-  // 立即并行预翻译当前播放位置附近的 6 句，拿到结果瞬间即零延迟出中文字幕
+  // 使用上下文批量翻译当前播放位置附近的 12 句，兼顾连贯性与零延迟首帧出字
   let startIdx = cues.findIndex((c) => c.end >= currentTime - 0.5);
   if (startIdx < 0) startIdx = 0;
-  const prioritySlice = cues.slice(startIdx, startIdx + 6);
-  const translations = {};
-  await Promise.all(
-    prioritySlice.map(async (cue) => {
-      try {
-        const zh = await translateText(cue.text);
-        if (zh) translations[cue.text] = zh;
-      } catch (_) {}
-    })
-  );
+  const priorityTexts = cues.slice(startIdx, startIdx + 12).map((c) => c.text);
+  let translations = {};
+  try {
+    translations = await translateBatch(priorityTexts);
+  } catch (_) {}
 
-  return { ok: true, cues, translations };
+  if (effectiveKey) {
+    idbPutVideoSubs(effectiveKey, cues, translations);
+  }
+
+  return { ok: true, cues, translations, fromCache: false };
 }
 
 // ================= Offscreen 音频捕获管理 =================
@@ -766,6 +1154,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
 
+        case 'TRANSLATE_BATCH': {
+          const translations = await translateBatch(message.texts);
+          sendResponse({ ok: true, translations });
+          break;
+        }
+
         case 'TRANSLATE_IMAGE': {
           const result = await translateImage(message.srcUrl);
           sendResponse({ ok: true, ...result });
@@ -775,6 +1169,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case 'TEST_TRANSLATE': {
           const translated = await translateText('Hello, welcome to VideoTrans bilingual subtitle extension.');
           sendResponse({ ok: true, translated });
+          break;
+        }
+
+        case 'TEST_ASR': {
+          const result = await testAsrConnection();
+          sendResponse(result);
+          break;
+        }
+
+        case 'CACHE_GET_VIDEO_SUBS': {
+          const entry = await idbGetVideoSubs(message.key);
+          sendResponse({ ok: true, entry });
+          break;
+        }
+
+        case 'CACHE_SET_VIDEO_SUBS': {
+          await idbPutVideoSubs(message.key, message.cues, message.translations);
+          sendResponse({ ok: true });
           break;
         }
 
@@ -795,6 +1207,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const result = await pretranscribeVideo({
             mp4Url: message.mp4Url || '',
             hlsUrl: message.hlsUrl || '',
+            cacheKey: message.cacheKey || '',
             currentTime: Number(message.currentTime) || 0
           });
           sendResponse(result);

@@ -54,6 +54,16 @@
       </div>
 
       <div class="field">
+        <label for="subtitleThemeSelect">字幕视觉主题</label>
+        <select id="subtitleThemeSelect">
+          <option value="netflix">经典深色胶囊（推荐）</option>
+          <option value="cinema">电影无底黑描边（零遮挡）</option>
+          <option value="glass">磨砂玻璃卡片</option>
+          <option value="yellow">高对比影院黄字</option>
+        </select>
+      </div>
+
+      <div class="field">
         <div class="field-row">
           <label for="fontSizeRange">字幕字号</label>
           <span id="fontSizeValue">18px</span>
@@ -106,12 +116,19 @@
       </div>
 
       <div class="tip-box">
-        提示：网页任意图片也可直接<strong>右键 → VideoTrans：翻译此图片为中文</strong>；字幕浮层支持拖拽与双击复位。
+        提示：鼠标悬停视频字幕可弹出快捷微控条；拖拽字幕会自动记忆位置，双击可复位。
       </div>
     </section>
 
     <section id="tab-engines" class="tab-panel">
-      <div class="section-label">1. 文本与图片翻译引擎</div>
+      <div class="section-label">1. 文本与图片翻译引擎（一键预设）</div>
+      <div class="preset-row" id="translatePresets">
+        <button type="button" class="preset-pill" data-translate-preset="free_google">免费 Google</button>
+        <button type="button" class="preset-pill" data-translate-preset="deepseek">DeepSeek</button>
+        <button type="button" class="preset-pill" data-translate-preset="gemini">Gemini</button>
+        <button type="button" class="preset-pill" data-translate-preset="openai">OpenAI</button>
+        <button type="button" class="preset-pill" data-translate-preset="ollama">Ollama 本地</button>
+      </div>
       <div class="field">
         <label for="translateProvider">翻译服务</label>
         <select id="translateProvider">
@@ -136,7 +153,12 @@
         </div>
       </div>
 
-      <div class="section-label">2. 语音识别引擎（X 等无字幕视频用）</div>
+      <div class="section-label">2. 语音识别引擎（X 等无字幕视频用 · 一键预设）</div>
+      <div class="preset-row" id="asrPresets">
+        <button type="button" class="preset-pill" data-asr-preset="groq">Groq 免费云端</button>
+        <button type="button" class="preset-pill" data-asr-preset="openai">OpenAI Whisper</button>
+        <button type="button" class="preset-pill" data-asr-preset="local">本地 Whisper</button>
+      </div>
       <div class="field">
         <label for="asrApiUrl">Whisper 兼容接口地址</label>
         <input type="text" id="asrApiUrl" placeholder="https://api.groq.com/openai/v1/audio/transcriptions" />
@@ -165,7 +187,8 @@
       </div>
 
       <div class="actions-row">
-        <button id="testTranslateBtn" class="btn btn-secondary">测试翻译连接</button>
+        <button id="testTranslateBtn" class="btn btn-secondary">测翻译</button>
+        <button id="testAsrBtn" class="btn btn-secondary">测语音识别</button>
         <button id="saveSettingsBtn" class="btn btn-primary">保存配置</button>
       </div>
       <div id="statusMsg" class="status-msg"></div>
