@@ -57,8 +57,15 @@
     chunkStartTime: 0,
     lastSpeechTime: 0
   };
+  const SUBTITLE_LINGER_MAX_MS = 2800;   // 句间空档最长额外停留 2.8 秒，下一句到来时立即无缝切换
+  const SUBTITLE_MIN_VISIBLE_MS = 2200;  // 每条中文字幕至少清晰保留 2.2 秒再因空档隐藏
+  const CUE_BRIDGE_MAX_SEC = 2.8;        // 时间轴字幕轨在下一句出现前最多延展 2.8 秒
+  const AUDIO_SUBTITLE_HOLD_MS = 10000;  // 实时音频识别字幕在下一句到来前最长停留 10 秒
+
   let lastRenderedOrig = '';
   let lastDisplayedZh = '';
+  let lastSubtitleShownAt = 0;
+  let subtitleEmptySince = 0;
   let hideTimer = null;
   const localTranslationCache = new Map();
   const pendingTranslations = new Map();
@@ -291,7 +298,11 @@
     if (!video || video.__vtPauseBound) return;
     video.__vtPauseBound = true;
     video.addEventListener('pause', () => stopDubbing(true));
-    video.addEventListener('seeking', () => stopDubbing(true));
+    video.addEventListener('seeking', () => {
+      stopDubbing(true);
+      lastSubtitleShownAt = 0;
+      subtitleEmptySince = 0;
+    });
     video.addEventListener('ended', () => stopDubbing(true));
   }
 
@@ -789,6 +800,9 @@
       speakChinese(zhText, cueDurationSec);
     }
 
+    lastSubtitleShownAt = Date.now();
+    subtitleEmptySince = 0;
+
     if (hideTimer) {
       clearTimeout(hideTimer);
       hideTimer = null;
@@ -817,6 +831,8 @@
   function hideSubtitle() {
     if (overlayEl) overlayEl.classList.add('vt-hidden');
     lastDisplayedZh = '';
+    lastSubtitleShownAt = 0;
+    subtitleEmptySince = 0;
     toggleNativeCaptionsHidden(false);
   }
 
@@ -1133,6 +1149,7 @@
     let sourceLabel = IS_YOUTUBE ? 'YouTube 原生字幕 · 双语' : IS_X ? 'X 原生字幕 · 双语' : '原生字幕 · 双语';
 
     if (interceptedCues.length > 0) {
+      let bridgedIdx = -1;
       for (let i = 0; i < interceptedCues.length; i++) {
         const cue = interceptedCues[i];
         if (now >= cue.start - 0.15 && now <= cue.end + 0.15) {
@@ -1141,6 +1158,20 @@
           remainingCueSec = Math.max(0.8, cue.end - now);
           break;
         }
+        // 在下一条字幕出现前的空档里，允许上一条字幕平滑延展停留最多 CUE_BRIDGE_MAX_SEC 秒
+        const nextCue = interceptedCues[i + 1];
+        const bridgeEnd = nextCue
+          ? Math.min(cue.end + CUE_BRIDGE_MAX_SEC, nextCue.start - 0.08)
+          : cue.end + CUE_BRIDGE_MAX_SEC;
+        if (now > cue.end + 0.15 && now <= bridgeEnd) {
+          bridgedIdx = i;
+        }
+      }
+      if (!currentText && bridgedIdx >= 0) {
+        const cue = interceptedCues[bridgedIdx];
+        currentText = cue.text;
+        matchedIdx = bridgedIdx;
+        remainingCueSec = Math.max(0.8, cue.end + CUE_BRIDGE_MAX_SEC - now);
       }
     }
 
@@ -1159,12 +1190,24 @@
     }
 
     if (!currentText) {
+      // 视频暂停时保留当前字幕，方便慢慢阅读
+      if (video.paused) return;
       if (lastRenderedOrig) {
-        lastRenderedOrig = '';
-        hideSubtitle();
+        const nowMs = Date.now();
+        if (!subtitleEmptySince) {
+          subtitleEmptySince = nowMs;
+        }
+        const emptyElapsed = nowMs - subtitleEmptySince;
+        const visibleElapsed = lastSubtitleShownAt ? nowMs - lastSubtitleShownAt : SUBTITLE_MIN_VISIBLE_MS;
+        if (emptyElapsed >= SUBTITLE_LINGER_MAX_MS && visibleElapsed >= SUBTITLE_MIN_VISIBLE_MS) {
+          lastRenderedOrig = '';
+          hideSubtitle();
+        }
       }
       return;
     }
+
+    subtitleEmptySince = 0;
 
     currentText = currentText.replace(/\s+/g, ' ').trim();
     if (!currentText) return;
@@ -1532,7 +1575,7 @@
       case 'AUDIO_SUBTITLE':
         if (settings.enabled) {
           const label = IS_X ? 'X 音频实时识别 · 双语' : '音频实时识别 · 双语';
-          showSubtitle(message.translated, message.original, label, 7000, true);
+          showSubtitle(message.translated, message.original, label, AUDIO_SUBTITLE_HOLD_MS, true);
         }
         sendResponse({ ok: true });
         break;
