@@ -692,6 +692,168 @@ async function translateImage(imageUrl) {
 
 // ================= 直接音频分片 ASR（供 content.js 无权限弹窗一键捕获使用） =================
 
+// ================= 统一弹性 ASR 客户端（Groq 429 双模型自动切换 + 本地 Whisper 兜底 + 冷却退避） =================
+
+const LOCAL_WHISPER_HEALTH_URL = 'http://127.0.0.1:8765/health';
+const LOCAL_WHISPER_ASR_URL = 'http://127.0.0.1:8765/v1/audio/transcriptions';
+const asrModelCooldownUntil = new Map(); // modelKey -> timestamp ms
+let localWhisperHealthCache = { checkedAt: 0, alive: false };
+let lastRateLimitNoticeAt = 0;
+
+function isGroqAsrUrl(url) {
+  return typeof url === 'string' && url.toLowerCase().includes('api.groq.com');
+}
+
+function parseRetryAfterSeconds(res, errBody) {
+  const headerVal = Number(res?.headers?.get?.('retry-after'));
+  if (Number.isFinite(headerVal) && headerVal > 0) {
+    return Math.max(5, Math.ceil(headerVal));
+  }
+  const text = String(errBody || '');
+  // 匹配 Groq 返回的 "Please try again in 1m23.4s" / "12.5s" / "1h2m3s"
+  const compound = text.match(/try again in\s+(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s/i);
+  if (compound) {
+    const h = Number(compound[1] || 0);
+    const m = Number(compound[2] || 0);
+    const s = Number(compound[3] || 0);
+    const total = Math.ceil(h * 3600 + m * 60 + s);
+    if (total > 0) return Math.max(5, total);
+  }
+  return 20;
+}
+
+function formatWaitDuration(seconds) {
+  const sec = Math.max(1, Math.ceil(seconds));
+  if (sec < 60) return `${sec} 秒`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return rem > 0 ? `${min} 分 ${rem} 秒` : `${min} 分钟`;
+}
+
+async function isLocalWhisperAlive() {
+  const now = Date.now();
+  if (now - localWhisperHealthCache.checkedAt < 15000) {
+    return localWhisperHealthCache.alive;
+  }
+  try {
+    const res = await fetchWithTimeout(LOCAL_WHISPER_HEALTH_URL, {}, 450);
+    const alive = Boolean(res && res.ok);
+    localWhisperHealthCache = { checkedAt: now, alive };
+    return alive;
+  } catch (_) {
+    localWhisperHealthCache = { checkedAt: now, alive: false };
+    return false;
+  }
+}
+
+function getAsrCandidateModels(settings) {
+  const primary = (settings.asrModel || 'whisper-large-v3-turbo').trim();
+  if (!isGroqAsrUrl(settings.asrApiUrl)) return [primary];
+  // Groq 的 turbo 与 v3 拥有独立 RPM/配额桶，限流时自动互切可立刻翻倍免费额度
+  const fallback = primary === 'whisper-large-v3-turbo' ? 'whisper-large-v3' : 'whisper-large-v3-turbo';
+  return [primary, fallback];
+}
+
+async function postAsrSingle({ url, apiKey, model, blob, filename, language, responseFormat, timeoutMs }) {
+  const formData = new FormData();
+  formData.append('file', blob, filename || 'segment.webm');
+  formData.append('model', model);
+  if (responseFormat) {
+    formData.append('response_format', responseFormat);
+  }
+  if (language && language !== 'auto') {
+    formData.append('language', language);
+  }
+
+  const headers = {};
+  if (apiKey) {
+    headers['Authorization'] = `Bearer ${apiKey}`;
+  }
+
+  return fetchWithTimeout(
+    url,
+    {
+      method: 'POST',
+      headers,
+      body: formData
+    },
+    timeoutMs || 20000
+  );
+}
+
+async function requestAsrWithFailover({ blob, filename, responseFormat = '', timeoutMs = 20000, settings, allowSilentCooldown = false }) {
+  const now = Date.now();
+  const candidates = getAsrCandidateModels(settings);
+  let minCooldownRemainingSec = Infinity;
+  let lastError = null;
+
+  for (const model of candidates) {
+    const cooldownKey = `${settings.asrApiUrl}|${model}`;
+    const until = asrModelCooldownUntil.get(cooldownKey) || 0;
+    if (until > now) {
+      minCooldownRemainingSec = Math.min(minCooldownRemainingSec, (until - now) / 1000);
+      continue;
+    }
+
+    const res = await postAsrSingle({
+      url: settings.asrApiUrl,
+      apiKey: settings.asrApiKey,
+      model,
+      blob,
+      filename,
+      language: settings.sourceLang,
+      responseFormat,
+      timeoutMs
+    });
+
+    if (res.ok) {
+      return await res.json();
+    }
+
+    const errBody = await res.text().catch(() => '');
+    if (res.status === 429) {
+      const waitSec = parseRetryAfterSeconds(res, errBody);
+      asrModelCooldownUntil.set(cooldownKey, Date.now() + waitSec * 1000);
+      minCooldownRemainingSec = Math.min(minCooldownRemainingSec, waitSec);
+      lastError = new Error(`Groq 语音识别触发限流，约 ${formatWaitDuration(waitSec)}后自动恢复（可启动本地 Whisper 或稍候）`);
+      continue;
+    }
+
+    throw new Error(`ASR HTTP ${res.status}: ${errBody.slice(0, 120)}`);
+  }
+
+  // 所有云端候选模型均在 429 冷却中：若本机运行了本地 Whisper 服务，自动无缝接管
+  if (!settings.asrApiUrl.includes('127.0.0.1') && !settings.asrApiUrl.includes('localhost')) {
+    if (await isLocalWhisperAlive()) {
+      const localRes = await postAsrSingle({
+        url: LOCAL_WHISPER_ASR_URL,
+        apiKey: '',
+        model: 'base',
+        blob,
+        filename,
+        language: settings.sourceLang,
+        responseFormat,
+        timeoutMs: Math.max(timeoutMs, 30000)
+      });
+      if (localRes.ok) {
+        return await localRes.json();
+      }
+    }
+  }
+
+  const remainSec = Number.isFinite(minCooldownRemainingSec) ? Math.max(1, Math.ceil(minCooldownRemainingSec)) : 15;
+  const friendlyMsg = `Groq 语音识别触发限流，约 ${formatWaitDuration(remainSec)}后自动恢复（可启动本地 Whisper 或稍候）`;
+  if (allowSilentCooldown) {
+    const shouldNotify = Date.now() - lastRateLimitNoticeAt >= 12000;
+    if (shouldNotify) {
+      lastRateLimitNoticeAt = Date.now();
+      throw new Error(friendlyMsg);
+    }
+    return { __rateLimitedSilent: true };
+  }
+  throw lastError || new Error(friendlyMsg);
+}
+
 async function checkAsrConfig() {
   const settings = await getSettings();
   const isLocalAsr =
@@ -714,30 +876,17 @@ async function transcribeAudioChunk(base64, mimeType, tabId) {
   const blob = new Blob([bytes], { type: mimeType || 'audio/webm' });
   if (blob.size < 1500) return { ok: true, original: '', translated: '' };
 
-  const formData = new FormData();
-  formData.append('file', blob, 'segment.webm');
-  formData.append('model', settings.asrModel || 'whisper-large-v3-turbo');
-  if (settings.sourceLang && settings.sourceLang !== 'auto') {
-    formData.append('language', settings.sourceLang);
-  }
-
-  const headers = {};
-  if (settings.asrApiKey) {
-    headers['Authorization'] = `Bearer ${settings.asrApiKey}`;
-  }
-
-  const res = await fetch(settings.asrApiUrl, {
-    method: 'POST',
-    headers,
-    body: formData
+  const data = await requestAsrWithFailover({
+    blob,
+    filename: 'segment.webm',
+    timeoutMs: 20000,
+    settings,
+    allowSilentCooldown: true
   });
-
-  if (!res.ok) {
-    const errBody = await res.text().catch(() => '');
-    throw new Error(`ASR HTTP ${res.status}: ${errBody.slice(0, 120)}`);
+  if (data?.__rateLimitedSilent) {
+    return { ok: true, original: '', translated: '', rateLimited: true };
   }
 
-  const data = await res.json();
   const text = (data?.text || '').trim();
   const hallucinations = ['Thank you.', 'Thanks for watching.', 'you', '字幕由', '请不吝点赞'];
   if (!text || text.length <= 1 || hallucinations.includes(text)) {
@@ -991,35 +1140,14 @@ async function pretranscribeVideo({ mp4Url, hlsUrl, cacheKey = '', currentTime =
     throw new Error('视频源无法预下载');
   }
 
-  const formData = new FormData();
-  formData.append('file', media.blob, media.filename);
-  formData.append('model', settings.asrModel || 'whisper-large-v3-turbo');
-  formData.append('response_format', 'verbose_json');
-  if (settings.sourceLang && settings.sourceLang !== 'auto') {
-    formData.append('language', settings.sourceLang);
-  }
-
-  const headers = {};
-  if (settings.asrApiKey) {
-    headers['Authorization'] = `Bearer ${settings.asrApiKey}`;
-  }
-
-  const res = await fetchWithTimeout(
-    settings.asrApiUrl,
-    {
-      method: 'POST',
-      headers,
-      body: formData
-    },
-    45000
-  );
-
-  if (!res.ok) {
-    const errBody = await res.text().catch(() => '');
-    throw new Error(`ASR HTTP ${res.status}: ${errBody.slice(0, 120)}`);
-  }
-
-  const data = await res.json();
+  const data = await requestAsrWithFailover({
+    blob: media.blob,
+    filename: media.filename,
+    responseFormat: 'verbose_json',
+    timeoutMs: 45000,
+    settings,
+    allowSilentCooldown: false
+  });
   const rawSegments = Array.isArray(data?.segments) ? data.segments : [];
   const hallucinations = new Set(['Thank you.', 'Thanks for watching.', 'you', '字幕由', '请不吝点赞']);
 

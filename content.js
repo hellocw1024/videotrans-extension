@@ -70,15 +70,17 @@
   const localTranslationCache = new Map();
   const pendingTranslations = new Map();
 
-  // ================= 中文语音配音 + 平滑原声压低 + 智能动态语速 =================
+  // ================= 中文语音配音 + 平滑原声压低 + 完整顺序朗读队列 =================
+  const TTS_MAX_QUEUE_SIZE = 12;
   let isDucked = false;
   let duckedVideo = null;
   let savedVolume = 1.0;
   let restoreVolumeTimer = null;
   let volumeRampRaf = null;
   let lastSpokenText = '';
-  let currentUtterEstEnd = 0;
-  let queuedUtterCount = 0;
+  let ttsQueue = []; // [{ text, cueDurationSec }]
+  let ttsIsSpeaking = false;
+  let ttsWatchdogTimer = null;
   let cachedZhVoice = null;
 
   function pickBestChineseVoice() {
@@ -208,34 +210,116 @@
     }, 320);
   }
 
+  function clearTtsWatchdog() {
+    if (ttsWatchdogTimer) {
+      clearTimeout(ttsWatchdogTimer);
+      ttsWatchdogTimer = null;
+    }
+  }
+
   function stopDubbing(immediateRestore = true) {
+    clearTtsWatchdog();
+    ttsQueue = [];
+    ttsIsSpeaking = false;
+    lastSpokenText = '';
     if ('speechSynthesis' in window) {
       try {
         window.speechSynthesis.cancel();
       } catch (_) {}
     }
-    lastSpokenText = '';
-    currentUtterEstEnd = 0;
-    queuedUtterCount = 0;
     restoreVideoVolume(immediateRestore);
   }
 
-  function computeAdaptiveTtsRate(cleanText, cueDurationSec) {
+  function computeAdaptiveTtsRate(cleanText, cueDurationSec, backlogCount = 0) {
     const baseRate = Math.max(0.8, Math.min(1.8, Number(settings.ttsRate) || 1.15));
-    if (!cueDurationSec || cueDurationSec <= 0.4 || cueDurationSec > 15) {
-      return baseRate;
+    let rate = baseRate;
+
+    if (cueDurationSec && cueDurationSec > 0.4 && cueDurationSec <= 15) {
+      // 中文自然语速在 1.0x 约 4.6 字/秒；字多时间紧时微调提速
+      const charCount = cleanText.replace(/[\s，。！？、；：,.!?;:]/g, '').length;
+      if (charCount > 2) {
+        const availableSec = Math.max(0.85, cueDurationSec - 0.15);
+        const neededRate = (charCount / 4.6) / availableSec;
+        if (neededRate > rate) {
+          rate = Math.min(Math.max(baseRate, 1.55), Math.round(neededRate * 20) / 20);
+        }
+      }
     }
-    // 中文自然语速在 1.0x 约 4.6 字/秒；当本句字多时间紧时自动微调加速，减少被下一句掐断
-    const charCount = cleanText.replace(/[\s，。！？、；：,.!?;:]/g, '').length;
-    if (charCount <= 2) return baseRate;
-    const availableSec = Math.max(0.85, cueDurationSec - 0.15);
-    const neededRate = (charCount / 4.6) / availableSec;
-    const maxAdaptive = Math.min(1.85, Math.max(baseRate, 1.65));
-    const minAdaptive = Math.max(0.85, baseRate * 0.92);
-    if (neededRate > baseRate) {
-      return Math.min(maxAdaptive, Math.round(neededRate * 20) / 20);
+
+    // 若队列有积压，温和提速以自然追赶进度，绝不掐断任何句子
+    if (backlogCount >= 2) {
+      rate = Math.min(1.85, rate + Math.min(0.25, backlogCount * 0.06));
     }
-    return Math.max(minAdaptive, baseRate);
+    return Math.max(0.8, Math.min(1.85, Math.round(rate * 20) / 20));
+  }
+
+  function drainTtsQueue() {
+    if (ttsIsSpeaking || ttsQueue.length === 0) return;
+    if (!settings.enabled || !settings.ttsEnabled) {
+      ttsQueue = [];
+      restoreVideoVolume(false);
+      return;
+    }
+    if (!('speechSynthesis' in window)) {
+      ttsQueue = [];
+      return;
+    }
+
+    const video = activeVideo || pickBestVideo();
+    if (video && video.paused) {
+      ttsQueue = [];
+      restoreVideoVolume(true);
+      return;
+    }
+
+    const item = ttsQueue.shift();
+    if (!item || !item.text) {
+      drainTtsQueue();
+      return;
+    }
+
+    ttsIsSpeaking = true;
+    const rate = computeAdaptiveTtsRate(item.text, item.cueDurationSec, ttsQueue.length);
+    const utter = new SpeechSynthesisUtterance(item.text);
+    const voice = pickBestChineseVoice();
+    utter.lang = voice?.lang || 'zh-CN';
+    if (voice) utter.voice = voice;
+    utter.rate = rate;
+    utter.volume = 1.0;
+
+    let finished = false;
+    const onFinish = () => {
+      if (finished) return;
+      finished = true;
+      clearTtsWatchdog();
+      ttsIsSpeaking = false;
+      if (ttsQueue.length > 0 && settings.enabled && settings.ttsEnabled) {
+        // 连续朗读期间保持原声压低，不来回抖动音量
+        drainTtsQueue();
+      } else {
+        restoreVideoVolume(false);
+      }
+    };
+
+    const estDurationMs = Math.max(1500, ((item.text.length / 4.0) / rate) * 1000);
+    utter.onstart = () => duckVideoVolume(video || activeVideo);
+    utter.onend = onFinish;
+    utter.onerror = onFinish;
+
+    // 防护：macOS Chrome 偶发丢失 onend 事件时兜底推进队列，避免卡死
+    clearTtsWatchdog();
+    ttsWatchdogTimer = setTimeout(() => {
+      if (!finished && !window.speechSynthesis.speaking) {
+        onFinish();
+      }
+    }, estDurationMs + 4500);
+
+    duckVideoVolume(video || activeVideo);
+    try {
+      window.speechSynthesis.speak(utter);
+    } catch (_) {
+      onFinish();
+    }
   }
 
   function speakChinese(text, cueDurationSec = 0) {
@@ -248,50 +332,21 @@
     if (video && video.paused) return;
 
     lastSpokenText = clean;
-    const now = Date.now();
-    const estRemainingMs = currentUtterEstEnd - now;
-    const isCurrentlySpeaking = window.speechSynthesis.speaking;
 
-    // 若上一句只剩 <=700ms 即将读完且队列未积压，顺接排队避免硬掐断半个词；否则立即切换防止越积越慢
-    if (!isCurrentlySpeaking || estRemainingMs > 700 || queuedUtterCount >= 1) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch (_) {}
-      queuedUtterCount = 0;
+    // 滚动字幕若扩展了队尾尚未朗读的同一句话，直接更新队尾避免重复读半句
+    const tail = ttsQueue[ttsQueue.length - 1];
+    if (tail && (clean.startsWith(tail.text) || tail.text.startsWith(clean))) {
+      tail.text = clean.length >= tail.text.length ? clean : tail.text;
+      tail.cueDurationSec = Math.max(tail.cueDurationSec, cueDurationSec);
+    } else {
+      ttsQueue.push({ text: clean, cueDurationSec });
+      // 超长队列保护：只丢弃最旧的未朗读项，绝不打断正在朗读的当前句
+      while (ttsQueue.length > TTS_MAX_QUEUE_SIZE) {
+        ttsQueue.shift();
+      }
     }
 
-    const rate = computeAdaptiveTtsRate(clean, cueDurationSec);
-    const utter = new SpeechSynthesisUtterance(clean);
-    const voice = pickBestChineseVoice();
-    utter.lang = voice?.lang || 'zh-CN';
-    if (voice) utter.voice = voice;
-    utter.rate = rate;
-    utter.volume = 1.0;
-
-    const estDurationMs = Math.max(700, ((clean.length / 4.6) / rate) * 1000);
-    queuedUtterCount++;
-
-    utter.onstart = () => {
-      currentUtterEstEnd = Date.now() + estDurationMs;
-      duckVideoVolume(video || activeVideo);
-    };
-    utter.onend = () => {
-      queuedUtterCount = Math.max(0, queuedUtterCount - 1);
-      if (!window.speechSynthesis.speaking) {
-        currentUtterEstEnd = 0;
-        restoreVideoVolume(false);
-      }
-    };
-    utter.onerror = () => {
-      queuedUtterCount = Math.max(0, queuedUtterCount - 1);
-      if (!window.speechSynthesis.speaking) {
-        currentUtterEstEnd = 0;
-        restoreVideoVolume(false);
-      }
-    };
-
-    duckVideoVolume(video || activeVideo);
-    window.speechSynthesis.speak(utter);
+    drainTtsQueue();
   }
 
   function bindVideoPauseGuard(video) {
@@ -1657,11 +1712,11 @@
     });
   }
 
-  // ================= 页面内直接音频捕获（方案一：低延迟短切分 VAD，点击播放器图标自动启动） =================
+  // ================= 页面内直接音频捕获（方案一：平衡低延迟与 Groq 20 RPM 限流保护） =================
   const DIRECT_RMS_THRESHOLD = 0.014;
-  const DIRECT_SILENCE_CUT_MS = 500;
-  const DIRECT_MAX_CHUNK_MS = 3200;
-  const DIRECT_MIN_SPEECH_MS = 450;
+  const DIRECT_SILENCE_CUT_MS = 750;
+  const DIRECT_MAX_CHUNK_MS = 4500;
+  const DIRECT_MIN_SPEECH_MS = 650;
 
   function computeDirectRms(dataArray) {
     let sum = 0;

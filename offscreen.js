@@ -14,11 +14,11 @@ let speechDetectedInChunk = false;
 let chunkStartTime = 0;
 let lastSpeechTime = 0;
 
-// VAD 能量与分段参数（低延迟优化：短停顿快速切分，减少画面与字幕滞后）
+// VAD 能量与分段参数（平衡低延迟与 Groq 20 RPM 限流保护）
 const RMS_THRESHOLD = 0.014;      // 人声能量阈值
-const SILENCE_CUT_MS = 500;       // 停顿超过 0.5 秒立即切句送审
-const MAX_CHUNK_MS = 3200;        // 单段最长 3.2 秒强制切分以大幅降低延迟
-const MIN_SPEECH_MS = 450;        // 过短噪声忽略
+const SILENCE_CUT_MS = 750;       // 停顿超过 0.75 秒切句送审
+const MAX_CHUNK_MS = 4500;        // 单段最长 4.5 秒，稳控在 Groq 20 RPM 限额内
+const MIN_SPEECH_MS = 650;        // 过短噪声忽略
 
 function computeRms(timeDomainData) {
   let sum = 0;
@@ -29,42 +29,37 @@ function computeRms(timeDomainData) {
   return Math.sqrt(sum / timeDomainData.length);
 }
 
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const idx = result.indexOf(',');
+      resolve(idx >= 0 ? result.slice(idx + 1) : '');
+    };
+    reader.onerror = () => reject(new Error('音频编码失败'));
+    reader.readAsDataURL(blob);
+  });
+}
+
 async function sendBlobToAsr(blob) {
   if (!blob || blob.size < 1500 || !currentSettings) return;
 
   try {
-    const formData = new FormData();
-    formData.append('file', blob, 'segment.webm');
-    formData.append('model', currentSettings.asrModel || 'whisper-large-v3-turbo');
-    if (currentSettings.sourceLang && currentSettings.sourceLang !== 'auto') {
-      formData.append('language', currentSettings.sourceLang);
-    }
-
-    const headers = {};
-    if (currentSettings.asrApiKey) {
-      headers['Authorization'] = `Bearer ${currentSettings.asrApiKey}`;
-    }
-
-    const res = await fetch(currentSettings.asrApiUrl, {
-      method: 'POST',
-      headers,
-      body: formData
+    // 统一交由 background.js 弹性 ASR 客户端执行（共享 Groq 429 双模型互切、本地 Whisper 兜底与冷却退避）
+    const base64 = await blobToBase64(blob);
+    if (!base64) return;
+    const res = await chrome.runtime.sendMessage({
+      type: 'ASR_AUDIO_CHUNK',
+      tabId: currentTabId,
+      base64,
+      mimeType: blob.type || 'audio/webm'
     });
-
-    if (!res.ok) {
-      const errBody = await res.text().catch(() => '');
-      throw new Error(`ASR HTTP ${res.status}: ${errBody.slice(0, 120)}`);
-    }
-
-    const data = await res.json();
-    const text = (data?.text || '').trim();
-    // 过滤常见 Whisper 静音幻觉短语
-    const hallucinations = ['Thank you.', 'Thanks for watching.', 'you', '字幕由', '请不吝点赞'];
-    if (text && text.length > 1 && !hallucinations.includes(text)) {
+    if (res && !res.ok && res.error) {
       chrome.runtime.sendMessage({
-        type: 'ASR_TRANSCRIPT',
+        type: 'ASR_ERROR',
         tabId: currentTabId,
-        text
+        error: res.error
       });
     }
   } catch (err) {
