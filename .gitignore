@@ -15,3 +15,6 @@ local_asr/__pycache__/
 
 # Large local video exports (published via GitHub Releases)
 docs/*.mp4
+
+# Chrome Web Store submission ZIP output
+dist/
