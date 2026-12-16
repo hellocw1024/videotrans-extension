@@ -12,3 +12,6 @@ local_asr/__pycache__/
 .env
 .env.*
 *.log
+
+# Large local video exports (published via GitHub Releases)
+docs/*.mp4
