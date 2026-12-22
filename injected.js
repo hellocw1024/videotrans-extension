@@ -1,5 +1,10 @@
-// 运行在页面 MAIN world，拦截 YouTube timedtext 及常见 VTT/SRT 字幕网络请求，并进行断句重组
+// 运行在页面 MAIN world，仅在 YouTube / X 拦截字幕与视频源网络请求，并进行断句重组
 (function () {
+  const HOST = location.hostname;
+  const IS_YOUTUBE_HOST = HOST.includes('youtube.com') || HOST.includes('youtube-nocookie.com');
+  const IS_X_HOST = HOST === 'x.com' || HOST.endsWith('.x.com') || HOST.includes('twitter.com');
+  if (!IS_YOUTUBE_HOST && !IS_X_HOST) return;
+
   if (window.__VIDEOTRANS_HOOKED__) return;
   window.__VIDEOTRANS_HOOKED__ = true;
 
@@ -125,10 +130,6 @@
 
   const VIDEO_SOURCE_BUFFER = (window.__VIDEOTRANS_VIDEO_SOURCES__ = []);
   const MAX_BUFFERED_VIDEO_SOURCES = 60;
-  const IS_X_HOST =
-    location.hostname === 'x.com' ||
-    location.hostname.endsWith('.x.com') ||
-    location.hostname.includes('twitter.com');
 
   function stripUrlQuery(u) {
     if (!u || typeof u !== 'string') return '';

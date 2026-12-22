@@ -3,10 +3,10 @@
   window.__VIDEOTRANS_CONTENT_LOADED__ = true;
 
   const HOST = location.hostname;
-  const IS_YOUTUBE = HOST.includes('youtube.com');
+  const IS_YOUTUBE = HOST.includes('youtube.com') || HOST.includes('youtube-nocookie.com');
   const IS_X = HOST === 'x.com' || HOST.endsWith('.x.com') || HOST.includes('twitter.com');
 
-  // ================= 注入 MAIN world 拦截器 =================
+  // ================= 注入 MAIN world 拦截器（仅限需要网络字幕/视频源拦截的平台） =================
   function injectHookScript() {
     try {
       const script = document.createElement('script');
@@ -15,7 +15,9 @@
       (document.head || document.documentElement).appendChild(script);
     } catch (_) {}
   }
-  injectHookScript();
+  if (IS_YOUTUBE || IS_X) {
+    injectHookScript();
+  }
 
   // ================= 状态管理 =================
   let settings = {
@@ -421,7 +423,7 @@
       if (IS_YOUTUBE) {
         host = v.closest('.html5-video-player') || document.querySelector('#movie_player') || v.parentElement;
       } else if (IS_X) {
-        host = v.closest('[data-testid="videoComponent"]') || v.closest('[data-testid="videoPlayer"]') || v.parentElement;
+        host = getXPlayerRoot(v) || v.parentElement;
       } else {
         let cur = v.parentElement;
         while (cur && cur !== document.body && cur !== document.documentElement) {
@@ -1094,12 +1096,42 @@
     return '';
   }
 
+  const X_PLAYER_CONTROL_SELECTOR =
+    'button[aria-label*="Settings"], button[aria-label*="设置"], button[aria-label*="Playback settings"], button[aria-label*="播放设置"], button[aria-label*="Full screen"], button[aria-label*="Fullscreen"], button[aria-label*="全屏"], button[aria-label*="Picture"], button[aria-label*="画中画"]';
+
   function getXPlayerRoot(video) {
     if (!IS_X) return null;
     if (video && typeof video.closest === 'function') {
-      return video.closest('[data-testid="videoComponent"], [data-testid="videoPlayer"]');
+      const legacy = video.closest('[data-testid="videoComponent"], [data-testid="videoPlayer"]');
+      if (legacy) return legacy;
+
+      // 兼容 X 新版 Tailwind 播放器（已移除 videoComponent/videoPlayer data-testid）
+      let cur = video.parentElement;
+      for (let depth = 0; cur && depth < 6; depth++, cur = cur.parentElement) {
+        if (cur === document.body || cur === document.documentElement || cur.tagName === 'ARTICLE' || cur.tagName === 'MAIN') {
+          break;
+        }
+        if (cur.querySelectorAll('video').length === 1 && cur.querySelector(X_PLAYER_CONTROL_SELECTOR)) {
+          return cur;
+        }
+      }
+      return video.parentElement || null;
     }
-    return document.querySelector('[data-testid="videoComponent"], [data-testid="videoPlayer"]');
+    const legacy = document.querySelector('[data-testid="videoComponent"], [data-testid="videoPlayer"]');
+    if (legacy) return legacy;
+    const firstVideo = document.querySelector('video');
+    return firstVideo ? getXPlayerRoot(firstVideo) : null;
+  }
+
+  function getAllXPlayerRoots() {
+    if (!IS_X) return [];
+    const roots = new Set();
+    document.querySelectorAll('[data-testid="videoComponent"], [data-testid="videoPlayer"]').forEach((el) => roots.add(el));
+    document.querySelectorAll('video').forEach((v) => {
+      const root = getXPlayerRoot(v);
+      if (root) roots.add(root);
+    });
+    return Array.from(roots);
   }
 
   function findXCaptionButton(videoOrPlayer) {
@@ -2289,15 +2321,16 @@
   }
 
   function injectXPlayerButtons() {
-    if (!IS_X) return;
-    const players = document.querySelectorAll('[data-testid="videoComponent"], [data-testid="videoPlayer"]');
+    if (!IS_X || !chrome.runtime?.id) return;
+    const players = getAllXPlayerRoots();
     players.forEach((player) => {
       if (player.querySelector('[data-vt-player-btn="1"]')) return;
 
-      // 在控制栏中定位设置齿轮或全屏按钮（兼容中英文界面）
+      // 在控制栏中定位设置齿轮、全屏或画中画按钮（兼容新旧版 X 与中英文界面）
       const anchorBtn =
         player.querySelector('button[aria-label*="Settings"], button[aria-label*="设置"], button[aria-label*="Playback settings"], button[aria-label*="播放设置"]') ||
-        player.querySelector('button[aria-label*="Full screen"], button[aria-label*="全屏"]');
+        player.querySelector('button[aria-label*="Full screen"], button[aria-label*="Fullscreen"], button[aria-label*="全屏"]') ||
+        player.querySelector('button[aria-label*="Picture"], button[aria-label*="画中画"]');
 
       if (!anchorBtn || !anchorBtn.parentElement) return;
 
@@ -2312,6 +2345,7 @@
   }
 
   function scanAndInjectPlayerButtons() {
+    if (!chrome.runtime?.id) return;
     if (IS_YOUTUBE) injectYouTubePlayerButton();
     if (IS_X) injectXPlayerButtons();
   }

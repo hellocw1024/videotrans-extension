@@ -32,7 +32,14 @@
   },
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
+      "matches": [
+        "*://*.youtube.com/*",
+        "*://*.youtube-nocookie.com/*",
+        "*://x.com/*",
+        "*://*.x.com/*",
+        "*://twitter.com/*",
+        "*://*.twitter.com/*"
+      ],
       "js": ["injected.js"],
       "run_at": "document_start",
       "world": "MAIN",
@@ -48,7 +55,18 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["injected.js", "icons/icon48.png"],
+      "resources": ["injected.js"],
+      "matches": [
+        "*://*.youtube.com/*",
+        "*://*.youtube-nocookie.com/*",
+        "*://x.com/*",
+        "*://*.x.com/*",
+        "*://twitter.com/*",
+        "*://*.twitter.com/*"
+      ]
+    },
+    {
+      "resources": ["icons/icon48.png"],
       "matches": ["<all_urls>"]
     }
   ]
