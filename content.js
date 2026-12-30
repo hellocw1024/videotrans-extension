@@ -27,7 +27,12 @@
     subtitleTheme: 'netflix', // 'netflix' | 'cinema' | 'glass' | 'yellow'
     fontSize: 18,
     ttsEnabled: false,
+    ttsProvider: 'browser',
     ttsVoice: 'auto',
+    ttsApiUrl: 'http://127.0.0.1:8766/v1/audio/speech',
+    ttsApiKey: '',
+    ttsModel: 'neutts-mini-1',
+    ttsApiVoice: 'mei',
     ttsRate: 1.15,
     duckVolume: 18,
     imageTranslateHover: true
@@ -219,11 +224,33 @@
     }
   }
 
+  let activeTtsAudio = null;
+  let activeTtsAudioUrl = '';
+  let ttsSessionToken = 0;
+
+  function releaseActiveTtsAudio() {
+    if (activeTtsAudio) {
+      try {
+        activeTtsAudio.onended = null;
+        activeTtsAudio.onerror = null;
+        activeTtsAudio.pause();
+        activeTtsAudio.src = '';
+      } catch (_) {}
+      activeTtsAudio = null;
+    }
+    if (activeTtsAudioUrl) {
+      try { URL.revokeObjectURL(activeTtsAudioUrl); } catch (_) {}
+      activeTtsAudioUrl = '';
+    }
+  }
+
   function stopDubbing(immediateRestore = true) {
+    ttsSessionToken += 1;
     clearTtsWatchdog();
     ttsQueue = [];
     ttsIsSpeaking = false;
     lastSpokenText = '';
+    releaseActiveTtsAudio();
     if ('speechSynthesis' in window) {
       try {
         window.speechSynthesis.cancel();
@@ -255,6 +282,54 @@
     return Math.max(0.8, Math.min(1.85, Math.round(rate * 20) / 20));
   }
 
+  function speakViaBrowserSynth(text, rate, video, onFinish) {
+    if (!('speechSynthesis' in window)) {
+      onFinish();
+      return;
+    }
+    const utter = new SpeechSynthesisUtterance(text);
+    const voice = pickBestChineseVoice();
+    utter.lang = voice?.lang || 'zh-CN';
+    if (voice) utter.voice = voice;
+    utter.rate = rate;
+    utter.volume = 1.0;
+
+    const estDurationMs = Math.max(1500, ((text.length / 4.0) / rate) * 1000);
+    utter.onstart = () => duckVideoVolume(video || activeVideo);
+    utter.onend = onFinish;
+    utter.onerror = onFinish;
+
+    clearTtsWatchdog();
+    ttsWatchdogTimer = setTimeout(() => {
+      if (ttsIsSpeaking && !window.speechSynthesis.speaking) {
+        onFinish();
+      }
+    }, estDurationMs + 4500);
+
+    duckVideoVolume(video || activeVideo);
+    try {
+      window.speechSynthesis.speak(utter);
+    } catch (_) {
+      onFinish();
+    }
+  }
+
+  function prefetchNextTtsItem() {
+    if (settings.ttsProvider !== 'openai_compat' || !settings.enabled || !settings.ttsEnabled) return;
+    if (!ttsIsSpeaking || ttsQueue.length === 0) return;
+    const next = ttsQueue[0];
+    if (!next || !next.text || next.prefetchPromise) return;
+    const token = ttsSessionToken;
+    const rate = computeAdaptiveTtsRate(next.text, next.cueDurationSec, Math.max(0, ttsQueue.length - 1));
+    next.prefetchToken = token;
+    next.prefetchRate = rate;
+    next.prefetchPromise = safeSendMessage({
+      type: 'SYNTHESIZE_TTS',
+      text: next.text,
+      rate
+    }).catch(() => ({ ok: false }));
+  }
+
   function drainTtsQueue() {
     if (ttsIsSpeaking || ttsQueue.length === 0) return;
     if (!settings.enabled || !settings.ttsEnabled) {
@@ -262,7 +337,9 @@
       restoreVideoVolume(false);
       return;
     }
-    if (!('speechSynthesis' in window)) {
+
+    const useCustomApi = settings.ttsProvider === 'openai_compat';
+    if (!useCustomApi && !('speechSynthesis' in window)) {
       ttsQueue = [];
       return;
     }
@@ -281,20 +358,17 @@
     }
 
     ttsIsSpeaking = true;
+    const myToken = ttsSessionToken;
     const rate = computeAdaptiveTtsRate(item.text, item.cueDurationSec, ttsQueue.length);
-    const utter = new SpeechSynthesisUtterance(item.text);
-    const voice = pickBestChineseVoice();
-    utter.lang = voice?.lang || 'zh-CN';
-    if (voice) utter.voice = voice;
-    utter.rate = rate;
-    utter.volume = 1.0;
 
     let finished = false;
     const onFinish = () => {
       if (finished) return;
       finished = true;
       clearTtsWatchdog();
+      releaseActiveTtsAudio();
       ttsIsSpeaking = false;
+      if (myToken !== ttsSessionToken) return;
       if (ttsQueue.length > 0 && settings.enabled && settings.ttsEnabled) {
         // 连续朗读期间保持原声压低，不来回抖动音量
         drainTtsQueue();
@@ -303,30 +377,72 @@
       }
     };
 
-    const estDurationMs = Math.max(1500, ((item.text.length / 4.0) / rate) * 1000);
-    utter.onstart = () => duckVideoVolume(video || activeVideo);
-    utter.onend = onFinish;
-    utter.onerror = onFinish;
+    if (useCustomApi) {
+      // 复用预合成音频（0ms 衔接）；若未预合成则现场发起请求
+      const synthPromise =
+        item.prefetchPromise && item.prefetchToken === myToken
+          ? item.prefetchPromise
+          : safeSendMessage({
+              type: 'SYNTHESIZE_TTS',
+              text: item.text,
+              rate
+            });
 
-    // 防护：macOS Chrome 偶发丢失 onend 事件时兜底推进队列，避免卡死
-    clearTtsWatchdog();
-    ttsWatchdogTimer = setTimeout(() => {
-      if (!finished && !window.speechSynthesis.speaking) {
-        onFinish();
-      }
-    }, estDurationMs + 4500);
+      // 当前句进入合成/播放期间，并行预合成队首下一句
+      prefetchNextTtsItem();
 
-    duckVideoVolume(video || activeVideo);
-    try {
-      window.speechSynthesis.speak(utter);
-    } catch (_) {
-      onFinish();
+      synthPromise
+        .then((res) => {
+          if (finished || myToken !== ttsSessionToken || !settings.enabled || !settings.ttsEnabled) {
+            onFinish();
+            return;
+          }
+          if (!res?.ok || !res.base64) {
+            // 本地 NeuTTS 未启动或接口异常时自动平滑降级为浏览器系统音色，避免静音断档
+            speakViaBrowserSynth(item.text, rate, video, onFinish);
+            return;
+          }
+          const binary = atob(res.base64);
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+          const blob = new Blob([bytes], { type: res.mimeType || 'audio/wav' });
+          const url = URL.createObjectURL(blob);
+          const audio = new Audio(url);
+          activeTtsAudio = audio;
+          activeTtsAudioUrl = url;
+          audio.volume = 1.0;
+          audio.onended = onFinish;
+          audio.onerror = onFinish;
+          duckVideoVolume(video || activeVideo);
+
+          clearTtsWatchdog();
+          const estDurationMs = Math.max(2500, ((item.text.length / 3.5) / rate) * 1000);
+          ttsWatchdogTimer = setTimeout(() => {
+            if (!finished && activeTtsAudio && activeTtsAudio.paused) {
+              onFinish();
+            }
+          }, estDurationMs + 6000);
+
+          audio.play().catch(() => {
+            speakViaBrowserSynth(item.text, rate, video, onFinish);
+          });
+        })
+        .catch(() => {
+          if (!finished && myToken === ttsSessionToken) {
+            speakViaBrowserSynth(item.text, rate, video, onFinish);
+          } else {
+            onFinish();
+          }
+        });
+      return;
     }
+
+    speakViaBrowserSynth(item.text, rate, video, onFinish);
   }
 
   function speakChinese(text, cueDurationSec = 0) {
     if (!settings.enabled || !settings.ttsEnabled) return;
-    if (!('speechSynthesis' in window)) return;
+    if (settings.ttsProvider !== 'openai_compat' && !('speechSynthesis' in window)) return;
     const clean = (text || '').trim();
     if (!clean || clean === lastSpokenText) return;
 
@@ -338,7 +454,12 @@
     // 滚动字幕若扩展了队尾尚未朗读的同一句话，直接更新队尾避免重复读半句
     const tail = ttsQueue[ttsQueue.length - 1];
     if (tail && (clean.startsWith(tail.text) || tail.text.startsWith(clean))) {
-      tail.text = clean.length >= tail.text.length ? clean : tail.text;
+      const nextText = clean.length >= tail.text.length ? clean : tail.text;
+      if (nextText !== tail.text) {
+        tail.text = nextText;
+        tail.prefetchPromise = null;
+        tail.prefetchToken = 0;
+      }
       tail.cueDurationSec = Math.max(tail.cueDurationSec, cueDurationSec);
     } else {
       ttsQueue.push({ text: clean, cueDurationSec });
@@ -348,7 +469,11 @@
       }
     }
 
-    drainTtsQueue();
+    if (ttsIsSpeaking) {
+      prefetchNextTtsItem();
+    } else {
+      drainTtsQueue();
+    }
   }
 
   function bindVideoPauseGuard(video) {
@@ -1466,6 +1591,7 @@
   const recentXHlsUrls = [];
   const pretranscribedCache = new Map();
   let isPretranscribing = false;
+  let pretranscribeSeq = 0;
 
   function stripQuery(u) {
     if (!u || typeof u !== 'string') return '';
@@ -1661,14 +1787,22 @@
 
       case 'AUDIO_SUBTITLE':
         if (settings.enabled) {
-          const label = IS_X ? 'X 音频实时识别 · 双语' : '音频实时识别 · 双语';
-          showSubtitle(message.translated, message.original, label, AUDIO_SUBTITLE_HOLD_MS, true);
+          const isPartial = Boolean(message.isPartial);
+          const label = message.engineLabel || (IS_X ? 'X 音频实时识别 · 双语' : '音频实时识别 · 双语');
+          showSubtitle(message.translated, message.original, label, AUDIO_SUBTITLE_HOLD_MS, !isPartial);
         }
         sendResponse({ ok: true });
         break;
 
       case 'AUDIO_ERROR':
         showError(`音频识别提示：${message.error}`);
+        sendResponse({ ok: true });
+        break;
+
+      case 'TINYASR_PROGRESS':
+        if (message.progress?.message) {
+          showSubtitle(message.progress.message, '', 'TinyASR 离线引擎', 6000, false);
+        }
         sendResponse({ ok: true });
         break;
 
@@ -1729,18 +1863,21 @@
 
   function refreshPlayerButtonsState() {
     const btns = document.querySelectorAll('[data-vt-player-btn="1"]');
+    const capturingNow = audioCapturing || directCaptureActive || isPretranscribing;
     btns.forEach((btn) => {
       const btnVideo = btn.__vtVideoEl || pickBestVideo();
       const isOn = IS_X
-        ? (audioCapturing || (settings.enabled && hasXNativeSubtitles(btnVideo)))
-        : (settings.enabled || audioCapturing);
+        ? (capturingNow || (settings.enabled && hasXNativeSubtitles(btnVideo)))
+        : (settings.enabled || capturingNow);
       btn.classList.toggle('vt-player-active', isOn);
-      btn.classList.toggle('vt-player-capturing', audioCapturing);
-      btn.title = audioCapturing
-        ? 'VideoTrans：音频实时翻译中（点击停止）'
-        : isOn
-          ? 'VideoTrans：双语字幕翻译已开启（点击关闭）'
-          : 'VideoTrans：点击启动视频翻译';
+      btn.classList.toggle('vt-player-capturing', capturingNow);
+      btn.title = isPretranscribing
+        ? 'VideoTrans：极速预转写中（点击取消）'
+        : capturingNow
+          ? 'VideoTrans：音频实时翻译中（点击停止）'
+          : isOn
+            ? 'VideoTrans：双语字幕翻译已开启（点击关闭）'
+            : 'VideoTrans：点击启动视频翻译';
     });
   }
 
@@ -1876,7 +2013,26 @@
 
   function stopDirectAudioCapture(clearUi = false) {
     const wasActive = directCaptureActive;
+    const wasTinyStream = Boolean(directCaptureState.tinyAsrStreaming);
     directCaptureActive = false;
+    directCaptureState.tinyAsrStreaming = false;
+    directCaptureState.pcmChunks = [];
+    directCaptureState.pcmLen = 0;
+
+    if (directCaptureState.scriptNode) {
+      try {
+        directCaptureState.scriptNode.onaudioprocess = null;
+        directCaptureState.scriptNode.disconnect();
+      } catch (_) {}
+      directCaptureState.scriptNode = null;
+    }
+    if (directCaptureState.silentGain) {
+      try { directCaptureState.silentGain.disconnect(); } catch (_) {}
+      directCaptureState.silentGain = null;
+    }
+    if (wasTinyStream) {
+      safeSendMessage({ type: 'TINYASR_STREAM_STOP' });
+    }
 
     if (directCaptureState.vadTimer) {
       clearInterval(directCaptureState.vadTimer);
@@ -1930,6 +2086,37 @@
     }
   }
 
+  function downsampleDirectTo16k(float32, inputRate) {
+    if (!inputRate || inputRate === 16000) return new Float32Array(float32);
+    const ratio = inputRate / 16000;
+    const outLen = Math.max(1, Math.floor(float32.length / ratio));
+    const out = new Float32Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const pos = i * ratio;
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const a = float32[idx] || 0;
+      const b = float32[Math.min(idx + 1, float32.length - 1)] || a;
+      out[i] = a + (b - a) * frac;
+    }
+    return out;
+  }
+
+  function float32ToInt16Base64(float32) {
+    const int16 = new Int16Array(float32.length);
+    for (let i = 0; i < float32.length; i++) {
+      const s = Math.max(-1, Math.min(1, float32[i]));
+      int16[i] = s < 0 ? s * 32768 : s * 32767;
+    }
+    const bytes = new Uint8Array(int16.buffer);
+    let binary = '';
+    const CHUNK = 0x8000;
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+    }
+    return btoa(binary);
+  }
+
   async function startDirectAudioCapture(video) {
     if (!video) throw new Error('未检测到视频元素');
 
@@ -1977,6 +2164,82 @@
       await audioCtx.resume().catch(() => {});
     }
     const source = audioCtx.createMediaStreamSource(audioOnlyStream);
+
+    // C1：TinyASR 浏览器纯离线模式直走原生流式 PCM 通道（<500ms 逐词流式输出）
+    if (checkRes?.asrProvider === 'browser_tinyasr') {
+      const startRes = await safeSendMessage({
+        type: 'TINYASR_STREAM_START',
+        sourceLang: checkRes.sourceLang || 'en'
+      });
+      if (!startRes?.ok) {
+        try { audioCtx.close(); } catch (_) {}
+        const cfgErr = new Error(startRes?.error || 'TinyASR 离线流式引擎启动失败');
+        cfgErr.isConfigError = true;
+        throw cfgErr;
+      }
+
+      const scriptNode = audioCtx.createScriptProcessor(4096, 1, 1);
+      const silentGain = audioCtx.createGain();
+      silentGain.gain.value = 0;
+
+      directCaptureState.rawStream = audioOnlyStream;
+      directCaptureState.stream = null;
+      directCaptureState.audioCtx = audioCtx;
+      directCaptureState.analyser = null;
+      directCaptureState.scriptNode = scriptNode;
+      directCaptureState.silentGain = silentGain;
+      directCaptureState.tinyAsrStreaming = true;
+      directCaptureState.pcmChunks = [];
+      directCaptureState.pcmLen = 0;
+      directCaptureState.pushInFlight = false;
+      directCaptureActive = true;
+      audioCapturing = true;
+
+      const flushPcm = () => {
+        if (!directCaptureActive || !directCaptureState.tinyAsrStreaming || directCaptureState.pushInFlight || directCaptureState.pcmLen < 4480) {
+          return;
+        }
+        const merged = new Float32Array(directCaptureState.pcmLen);
+        let off = 0;
+        for (const c of directCaptureState.pcmChunks) {
+          merged.set(c, off);
+          off += c.length;
+        }
+        directCaptureState.pcmChunks = [];
+        directCaptureState.pcmLen = 0;
+        directCaptureState.pushInFlight = true;
+
+        const base64 = float32ToInt16Base64(merged);
+        safeSendMessage({ type: 'TINYASR_STREAM_PUSH', base64 }).finally(() => {
+          directCaptureState.pushInFlight = false;
+          if (directCaptureActive && directCaptureState.pcmLen >= 4480) {
+            flushPcm();
+          }
+        });
+      };
+
+      scriptNode.onaudioprocess = (ev) => {
+        if (!directCaptureActive || !directCaptureState.tinyAsrStreaming) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        const pcm16 = downsampleDirectTo16k(input, audioCtx.sampleRate);
+        directCaptureState.pcmChunks.push(pcm16);
+        directCaptureState.pcmLen += pcm16.length;
+        if (directCaptureState.pcmLen >= 4480) {
+          flushPcm();
+        }
+      };
+
+      // 注意：captureStream 不静音原视频，通过 gain=0 静音节点触发 onaudioprocess 防止回声
+      source.connect(scriptNode);
+      scriptNode.connect(silentGain);
+      silentGain.connect(audioCtx.destination);
+
+      toggleYouTubeNativeCaptions(false);
+      showSubtitle('TinyASR 离线流式识别已开启，正在实时转写…', '', 'TinyASR 离线流式', 3500, false);
+      refreshPlayerButtonsState();
+      return;
+    }
+
     const analyser = audioCtx.createAnalyser();
     analyser.fftSize = 1024;
     // 通过 WebAudio MediaStreamDestination 输出稳定恒定采样率音轨给 MediaRecorder，
@@ -2066,9 +2329,11 @@
     }
 
     if (isPretranscribing) return true;
+    const seq = ++pretranscribeSeq;
     isPretranscribing = true;
     activeVideo = video;
     currentVideoCacheKey = source.cacheKey;
+    refreshPlayerButtonsState();
     showSubtitle('正在预转写整段视频以实现零延迟同步…', '', '极速预转写', 8000, false);
 
     try {
@@ -2079,6 +2344,11 @@
         cacheKey: source.cacheKey,
         currentTime: Number(video.currentTime) || 0
       });
+
+      // 若用户在预转写完成前已手动点击关闭，则丢弃结果
+      if (seq !== pretranscribeSeq || !settings.enabled) {
+        return true;
+      }
 
       if (res?.ok && Array.isArray(res.cues) && res.cues.length > 0) {
         if (res.translations && typeof res.translations === 'object') {
@@ -2113,7 +2383,10 @@
       }
       return false;
     } finally {
-      isPretranscribing = false;
+      if (seq === pretranscribeSeq) {
+        isPretranscribing = false;
+        refreshPlayerButtonsState();
+      }
     }
   }
 
@@ -2193,11 +2466,16 @@
       activeVideo = videoEl;
     }
 
-    // 如果正在音频识别，点击即停止（同时清理页面直采和后台 tabCapture）
-    if (audioCapturing || directCaptureActive) {
+    // 如果正在音频识别或极速预转写，点击即彻底停止并熄灭图标
+    if (audioCapturing || directCaptureActive || isPretranscribing) {
+      pretranscribeSeq += 1;
+      isPretranscribing = false;
       stopDirectAudioCapture(false);
       await safeSendMessage({ type: 'STOP_AUDIO_CAPTURE' });
       audioCapturing = false;
+      settings.enabled = false;
+      await safeStorageSet({ enabled: false });
+      applyOverlayStyle();
       stopDubbing(true);
       hideSubtitle();
       refreshPlayerButtonsState();
@@ -2223,35 +2501,23 @@
         }
         showSubtitle('已开启 YouTube 双语字幕翻译', '', 'VideoTrans', 2000, false);
       } else {
+        stopDubbing(true);
         hideSubtitle();
       }
       refreshPlayerButtonsState();
       return;
     }
 
-    // X (Twitter)：优先检查是否有 CC 软字幕，有则直接翻译软字幕，绝不启动语音识别；无字幕则自动启动音频实时识别
+    // X (Twitter)：优先检查是否有 CC 软字幕或已预转写字幕，有则一键开关；无字幕则自动启动音频实时识别
     if (IS_X) {
       const v = videoEl || pickBestVideo();
       const hasNative = hasXNativeSubtitles(v);
       if (hasNative) {
         const ccBtn = findXCaptionButton(v);
         const ccOn = isXCaptionButtonOn(ccBtn);
-        const hasLiveText =
-          interceptedCues.length > 0 ||
-          Boolean(getNativeTrackText(v)) ||
-          Boolean(getXDomCaptionText(v));
-
-        // 若当前是开启状态但 X 原生 CC 还未点开且尚未拿到字幕，优先帮用户点开 CC 而不是关闭翻译
-        if (settings.enabled && ccBtn && !ccOn && !hasLiveText) {
-          ccBtn.click();
-          ensureNativeTracksReadable(v);
-          showSubtitle('已开启 X 软字幕双语翻译', '', 'VideoTrans', 2000, false);
-          refreshPlayerButtonsState();
-          return;
-        }
 
         settings.enabled = !settings.enabled;
-        await chrome.storage.sync.set({ enabled: settings.enabled });
+        await safeStorageSet({ enabled: settings.enabled });
         applyOverlayStyle();
 
         if (settings.enabled) {
@@ -2259,8 +2525,10 @@
             ccBtn.click();
           }
           ensureNativeTracksReadable(v);
+          syncSubtitles();
           showSubtitle('已开启 X 双语字幕翻译', '', 'VideoTrans', 2000, false);
         } else {
+          stopDubbing(true);
           hideSubtitle();
         }
         refreshPlayerButtonsState();

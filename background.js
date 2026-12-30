@@ -9,7 +9,12 @@ const DEFAULT_SETTINGS = {
   sourceLang: 'auto',
   // 中文语音配音配置
   ttsEnabled: false,
+  ttsProvider: 'browser', // 'browser' | 'openai_compat'（支持本机 NeuTTS / OpenAI TTS）
   ttsVoice: 'auto',
+  ttsApiUrl: 'http://127.0.0.1:8766/v1/audio/speech',
+  ttsApiKey: '',
+  ttsModel: 'neutts-mini-1',
+  ttsApiVoice: 'mei',
   ttsRate: 1.15,
   duckVolume: 18, // 配音时原视频保留音量百分比 (0-60)
   // 网页图片翻译配置
@@ -19,8 +24,8 @@ const DEFAULT_SETTINGS = {
   translateApiUrl: 'https://api.deepseek.com/v1/chat/completions',
   translateApiKey: '',
   translateModel: 'deepseek-chat',
-  // 语音识别配置（无字幕音频捕获模式使用）
-  asrProvider: 'openai_compat',
+  // 语音识别配置（默认采用浏览器纯离线 TinyASR WASM，零配置免 Key）
+  asrProvider: 'browser_tinyasr',
   asrApiUrl: 'https://api.groq.com/openai/v1/audio/transcriptions',
   asrApiKey: '',
   asrModel: 'whisper-large-v3-turbo'
@@ -136,8 +141,19 @@ function setCache(key, value) {
 }
 
 async function getSettings() {
-  const stored = await chrome.storage.sync.get(DEFAULT_SETTINGS);
-  return { ...DEFAULT_SETTINGS, ...stored };
+  const raw = await chrome.storage.sync.get(null);
+  const merged = { ...DEFAULT_SETTINGS, ...raw };
+  // 平滑兼容老用户：若历史配置未写过 asrProvider 但已填云端 Key 或本地 Whisper 地址，保留 openai_compat
+  if (raw.asrProvider === undefined) {
+    const hasCustomKey = Boolean((raw.asrApiKey || '').trim());
+    const hasLocalUrl =
+      typeof raw.asrApiUrl === 'string' &&
+      (raw.asrApiUrl.includes('127.0.0.1') || raw.asrApiUrl.includes('localhost'));
+    if (hasCustomKey || hasLocalUrl) {
+      merged.asrProvider = 'openai_compat';
+    }
+  }
+  return merged;
 }
 
 function registerContextMenus() {
@@ -267,7 +283,148 @@ async function translateWithGemini(text, settings) {
   return translated;
 }
 
-async function translateText(text) {
+function stripThinkingBlocks(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+}
+
+async function translateWithChromeBuiltin(text, settings) {
+  await ensureOffscreenDocument();
+  const res = await chrome.runtime.sendMessage({
+    target: 'offscreen',
+    type: 'CHROME_TRANSLATE',
+    text,
+    sourceLang: settings.sourceLang || 'auto',
+    targetLang: settings.targetLang || 'zh'
+  });
+  if (!res?.ok) {
+    throw new Error(res?.error || 'Chrome 原生离线翻译不可用');
+  }
+  return res.translated || '';
+}
+
+async function translateBatchWithChromeBuiltin(lines, settings) {
+  await ensureOffscreenDocument();
+  const res = await chrome.runtime.sendMessage({
+    target: 'offscreen',
+    type: 'CHROME_TRANSLATE',
+    texts: lines,
+    sourceLang: settings.sourceLang || 'auto',
+    targetLang: settings.targetLang || 'zh'
+  });
+  if (!res?.ok || !Array.isArray(res.translations) || res.translations.length !== lines.length) {
+    return null;
+  }
+  return res.translations;
+}
+
+// bilibili / Index-Translate 2B 官方对齐提示词（单轮 user 消息 + temperature=0 + 关闭 thinking）
+async function translateWithIndexTranslate(text, settings) {
+  const url = (settings.translateApiUrl || 'http://127.0.0.1:8000/v1/chat/completions').trim();
+  const headers = { 'Content-Type': 'application/json' };
+  const apiKey = (settings.translateApiKey || '').trim();
+  if (apiKey && apiKey.toUpperCase() !== 'EMPTY') {
+    headers['Authorization'] = `Bearer ${apiKey}`;
+  }
+  const prompt = `请将以下文本翻译为简体中文，直接输出翻译结果，不要进行任何解释。\n\n${text}`;
+  let res;
+  try {
+    res = await fetchWithTimeout(
+      url,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: (settings.translateModel || 'IndexTeam/Index-Translate-2B').trim(),
+          temperature: 0,
+          max_tokens: 1024,
+          chat_template_kwargs: { enable_thinking: false },
+          messages: [{ role: 'user', content: prompt }]
+        })
+      },
+      18000
+    );
+  } catch (err) {
+    if (/failed to fetch|networkerror|err_connection/i.test(err?.message || '')) {
+      throw new Error(`无法连接本地 Index-Translate 2B 服务 (${url})，请先在终端启动本地服务，或切回「Chrome 原生离线 / 免费 Google」`);
+    }
+    throw err;
+  }
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Index-Translate 请求失败 (${res.status}): ${errText.slice(0, 120)}`);
+  }
+  const data = await res.json();
+  const translated = stripThinkingBlocks(data?.choices?.[0]?.message?.content || '');
+  if (!translated) throw new Error('Index-Translate 未返回有效译文');
+  return translated;
+}
+
+async function translateBatchWithIndexTranslate(lines, settings) {
+  const url = (settings.translateApiUrl || 'http://127.0.0.1:8000/v1/chat/completions').trim();
+  const headers = { 'Content-Type': 'application/json' };
+  const apiKey = (settings.translateApiKey || '').trim();
+  if (apiKey && apiKey.toUpperCase() !== 'EMPTY') {
+    headers['Authorization'] = `Bearer ${apiKey}`;
+  }
+  // 使用 Index-Translate 官方 instTrans 硬约束格式批量翻字幕
+  const prompt =
+    `请将以下字幕翻译成简体中文，并且严格遵循所有约束要求。\n\n` +
+    `【源文】\n${JSON.stringify(lines)}\n\n` +
+    `【约束要求】\n` +
+    `1. 【硬性要求】严格返回与源文等长的 JSON 字符串数组，不得添加编号、解释或 markdown 代码块。\n` +
+    `2. 【注意】结合上下文保持口语自然与人称指代一致。\n\n` +
+    `只输出译文，不要有任何额外说明。`;
+
+  let res;
+  try {
+    res = await fetchWithTimeout(
+      url,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: (settings.translateModel || 'IndexTeam/Index-Translate-2B').trim(),
+          temperature: 0,
+          max_tokens: 2048,
+          chat_template_kwargs: { enable_thinking: false },
+          messages: [{ role: 'user', content: prompt }]
+        })
+      },
+      25000
+    );
+  } catch (err) {
+    if (/failed to fetch|networkerror|err_connection/i.test(err?.message || '')) {
+      throw new Error(`无法连接本地 Index-Translate 2B 服务 (${url})，请先在终端启动本地服务，或切回「Chrome 原生离线 / 免费 Google」`);
+    }
+    throw err;
+  }
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Index-Translate 批量翻译失败 (${res.status}): ${errText.slice(0, 120)}`);
+  }
+  const data = await res.json();
+  const raw = stripThinkingBlocks(data?.choices?.[0]?.message?.content || '');
+  return parseBatchJsonArray(raw, lines.length);
+}
+
+let localIndexTranslateAliveCache = { checkedAt: 0, alive: false };
+
+async function isLocalIndexTranslateAlive() {
+  const now = Date.now();
+  if (now - localIndexTranslateAliveCache.checkedAt < 30000) {
+    return localIndexTranslateAliveCache.alive;
+  }
+  try {
+    const res = await fetchWithTimeout('http://127.0.0.1:8000/v1/models', {}, 600);
+    localIndexTranslateAliveCache = { checkedAt: now, alive: res.ok };
+  } catch (_) {
+    localIndexTranslateAliveCache = { checkedAt: now, alive: false };
+  }
+  return localIndexTranslateAliveCache.alive;
+}
+
+async function translateText(text, { allowChromeFallback = true } = {}) {
   const cleanText = (text || '').replace(/\s+/g, ' ').trim();
   if (!cleanText) return '';
 
@@ -283,7 +440,30 @@ async function translateText(text) {
   }
 
   let result = '';
-  if (settings.translateProvider === 'openai_compat') {
+  if (settings.translateProvider === 'chrome_builtin') {
+    try {
+      result = await translateWithChromeBuiltin(cleanText, settings);
+    } catch (chromeErr) {
+      if (!allowChromeFallback) throw chromeErr;
+      // Chrome 原生翻译不可用或不支持该语种对时：优先自动降级至本机 Index-Translate 2B，其次免费翻译
+      if (await isLocalIndexTranslateAlive()) {
+        try {
+          result = await translateWithIndexTranslate(cleanText, {
+            ...settings,
+            translateApiUrl: 'http://127.0.0.1:8000/v1/chat/completions',
+            translateModel: 'IndexTeam/Index-Translate-2B',
+            translateApiKey: ''
+          });
+        } catch (_) {
+          result = await translateWithFreeGoogle(cleanText, settings.targetLang);
+        }
+      } else {
+        result = await translateWithFreeGoogle(cleanText, settings.targetLang);
+      }
+    }
+  } else if (settings.translateProvider === 'index_translate_2b') {
+    result = await translateWithIndexTranslate(cleanText, settings);
+  } else if (settings.translateProvider === 'openai_compat') {
     result = await translateWithOpenAICompat(cleanText, settings);
   } else if (settings.translateProvider === 'gemini') {
     result = await translateWithGemini(cleanText, settings);
@@ -444,7 +624,24 @@ async function translateBatch(rawTexts) {
 
     if (chunk.length > 1) {
       try {
-        if (settings.translateProvider === 'openai_compat') {
+        if (settings.translateProvider === 'chrome_builtin') {
+          translatedList = await translateBatchWithChromeBuiltin(chunk, settings);
+          if (!translatedList) {
+            if (await isLocalIndexTranslateAlive()) {
+              translatedList = await translateBatchWithIndexTranslate(chunk, {
+                ...settings,
+                translateApiUrl: 'http://127.0.0.1:8000/v1/chat/completions',
+                translateModel: 'IndexTeam/Index-Translate-2B',
+                translateApiKey: ''
+              }).catch(() => null);
+            }
+            if (!translatedList) {
+              translatedList = await translateBatchWithFreeGoogle(chunk, settings.targetLang);
+            }
+          }
+        } else if (settings.translateProvider === 'index_translate_2b') {
+          translatedList = await translateBatchWithIndexTranslate(chunk, settings);
+        } else if (settings.translateProvider === 'openai_compat') {
           translatedList = await translateBatchWithOpenAI(chunk, settings);
         } else if (settings.translateProvider === 'gemini') {
           translatedList = await translateBatchWithGemini(chunk, settings);
@@ -781,7 +978,47 @@ async function postAsrSingle({ url, apiKey, model, blob, filename, language, res
   );
 }
 
-async function requestAsrWithFailover({ blob, filename, responseFormat = '', timeoutMs = 20000, settings, allowSilentCooldown = false }) {
+async function blobToBase64InWorker(blob) {
+  const buf = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  const CHUNK = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+
+async function transcribeViaBrowserTinyAsr({ base64, blob, sourceLang }) {
+  await ensureOffscreenDocument();
+  const payloadBase64 = base64 || (blob ? await blobToBase64InWorker(blob) : '');
+  if (!payloadBase64) return { text: '', segments: [] };
+  const res = await chrome.runtime.sendMessage({
+    target: 'offscreen',
+    type: 'TINYASR_TRANSCRIBE',
+    base64: payloadBase64,
+    sourceLang: sourceLang || 'en'
+  });
+  if (!res?.ok) {
+    throw new Error(res?.error || 'TinyASR 浏览器离线识别失败');
+  }
+  return {
+    text: res.text || '',
+    segments: Array.isArray(res.segments) ? res.segments : [],
+    rtf: res.rtf || 0,
+    modelFile: res.modelFile || ''
+  };
+}
+
+async function requestAsrWithFailover({ blob, base64 = '', filename, responseFormat = '', timeoutMs = 20000, settings, allowSilentCooldown = false }) {
+  if (settings.asrProvider === 'browser_tinyasr') {
+    return await transcribeViaBrowserTinyAsr({
+      base64,
+      blob,
+      sourceLang: settings.sourceLang
+    });
+  }
+
   const now = Date.now();
   const candidates = getAsrCandidateModels(settings);
   let minCooldownRemainingSec = Infinity;
@@ -856,10 +1093,13 @@ async function requestAsrWithFailover({ blob, filename, responseFormat = '', tim
 
 async function checkAsrConfig() {
   const settings = await getSettings();
+  if (settings.asrProvider === 'browser_tinyasr') {
+    return settings;
+  }
   const isLocalAsr =
     settings.asrApiUrl.includes('localhost') || settings.asrApiUrl.includes('127.0.0.1');
   if (!settings.asrApiKey && !isLocalAsr) {
-    throw new Error('音频识别模式需要配置语音识别 API Key（推荐免费 Groq Whisper Key，或填本地 Whisper 地址）');
+    throw new Error('音频识别模式需要配置语音识别 API Key（推荐切换「浏览器离线 TinyASR」免 Key，或填免费 Groq Key）');
   }
   return settings;
 }
@@ -868,21 +1108,29 @@ async function transcribeAudioChunk(base64, mimeType, tabId) {
   const settings = await checkAsrConfig();
   if (!base64) return { ok: true, original: '', translated: '' };
 
-  const binaryStr = atob(base64);
-  const bytes = new Uint8Array(binaryStr.length);
-  for (let i = 0; i < binaryStr.length; i++) {
-    bytes[i] = binaryStr.charCodeAt(i);
-  }
-  const blob = new Blob([bytes], { type: mimeType || 'audio/webm' });
-  if (blob.size < 1500) return { ok: true, original: '', translated: '' };
+  let data;
+  if (settings.asrProvider === 'browser_tinyasr') {
+    data = await transcribeViaBrowserTinyAsr({
+      base64,
+      sourceLang: settings.sourceLang
+    });
+  } else {
+    const binaryStr = atob(base64);
+    const bytes = new Uint8Array(binaryStr.length);
+    for (let i = 0; i < binaryStr.length; i++) {
+      bytes[i] = binaryStr.charCodeAt(i);
+    }
+    const blob = new Blob([bytes], { type: mimeType || 'audio/webm' });
+    if (blob.size < 1500) return { ok: true, original: '', translated: '' };
 
-  const data = await requestAsrWithFailover({
-    blob,
-    filename: 'segment.webm',
-    timeoutMs: 20000,
-    settings,
-    allowSilentCooldown: true
-  });
+    data = await requestAsrWithFailover({
+      blob,
+      filename: 'segment.webm',
+      timeoutMs: 20000,
+      settings,
+      allowSilentCooldown: true
+    });
+  }
   if (data?.__rateLimitedSilent) {
     return { ok: true, original: '', translated: '', rateLimited: true };
   }
@@ -1043,6 +1291,26 @@ function createSilentWavBlob(durationSec = 0.35, sampleRate = 16000) {
 async function testAsrConnection() {
   const settings = await checkAsrConfig();
   const startedAt = Date.now();
+
+  if (settings.asrProvider === 'browser_tinyasr') {
+    await ensureOffscreenDocument();
+    const res = await chrome.runtime.sendMessage({
+      target: 'offscreen',
+      type: 'TINYASR_PREFETCH',
+      sourceLang: settings.sourceLang || 'en'
+    });
+    if (!res?.ok) {
+      throw new Error(res?.error || 'TinyASR 离线模型加载失败');
+    }
+    const ms = Date.now() - startedAt;
+    const label = res.model?.file || 'en-ru-uk.tzf';
+    return {
+      ok: true,
+      latencyMs: ms,
+      detail: `TinyASR 浏览器离线就绪（${label}，耗时 ${ms}ms）`
+    };
+  }
+
   const isLocal = settings.asrApiUrl.includes('localhost') || settings.asrApiUrl.includes('127.0.0.1');
 
   if (isLocal && settings.asrApiUrl.includes('/v1/audio/transcriptions')) {
@@ -1181,6 +1449,58 @@ async function pretranscribeVideo({ mp4Url, hlsUrl, cacheKey = '', currentTime =
   return { ok: true, cues, translations, fromCache: false };
 }
 
+async function synthesizeCustomTts({ text, rate, voice }) {
+  const settings = await getSettings();
+  const cleanText = String(text || '').trim();
+  if (!cleanText) throw new Error('朗读文本为空');
+
+  const url = (settings.ttsApiUrl || 'http://127.0.0.1:8766/v1/audio/speech').trim();
+  if (!url) throw new Error('请先配置 TTS 接口地址');
+
+  const isLocal = url.includes('127.0.0.1') || url.includes('localhost');
+  if (!settings.ttsApiKey && !isLocal) {
+    throw new Error('云端 TTS 接口需要填写 API Key');
+  }
+
+  const headers = { 'Content-Type': 'application/json' };
+  if (settings.ttsApiKey) {
+    headers['Authorization'] = `Bearer ${settings.ttsApiKey}`;
+  }
+
+  const speed = Math.max(0.5, Math.min(2.0, Number(rate) || Number(settings.ttsRate) || 1.15));
+  const payload = {
+    model: (settings.ttsModel || 'neutts-mini-1').trim(),
+    input: cleanText,
+    voice: (voice || settings.ttsApiVoice || 'mei').trim(),
+    language: 'zh',
+    speed,
+    response_format: 'wav'
+  };
+
+  const res = await fetchWithTimeout(
+    url,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload)
+    },
+    20000
+  );
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`TTS HTTP ${res.status}: ${errText.slice(0, 120)}`);
+  }
+
+  const blob = await res.blob();
+  if (!blob || blob.size < 100) {
+    throw new Error('TTS 返回音频为空');
+  }
+  const base64 = await blobToBase64InWorker(blob);
+  const mimeType = blob.type || res.headers.get('content-type') || 'audio/wav';
+  return { ok: true, base64, mimeType };
+}
+
 // ================= Offscreen 音频捕获管理 =================
 
 async function ensureOffscreenDocument() {
@@ -1197,11 +1517,7 @@ async function ensureOffscreenDocument() {
 }
 
 async function startTabAudioCapture(tabId) {
-  const settings = await getSettings();
-  const isLocalAsr = settings.asrApiUrl.includes('localhost') || settings.asrApiUrl.includes('127.0.0.1');
-  if (!settings.asrApiKey && !isLocalAsr) {
-    throw new Error('音频识别模式需要配置语音识别 API Key（推荐免费 Groq Whisper Key，或填本地 Whisper 地址）');
-  }
+  const settings = await checkAsrConfig();
 
   if (activeCaptureTabId !== null && activeCaptureTabId !== tabId) {
     await stopTabAudioCapture();
@@ -1262,7 +1578,69 @@ async function stopTabAudioCapture() {
   return { ok: true };
 }
 
+// ================= TinyASR 原生流式字幕翻译调度（<500ms 逐词更新） =================
+
+const streamStateByTab = new Map();
+
+function getTabStreamState(tabId) {
+  let st = streamStateByTab.get(tabId);
+  if (!st) {
+    st = { lastCommitted: '', lastPartial: '', lastPartialAt: 0, partialInFlight: false };
+    streamStateByTab.set(tabId, st);
+  }
+  return st;
+}
+
+async function handleTinyAsrStreamResult(tabId, result) {
+  if (!tabId || !result) return;
+  const st = getTabStreamState(tabId);
+  const commits = Array.isArray(result.commits) ? result.commits : [];
+
+  for (const item of commits) {
+    const text = (item?.text || '').trim();
+    if (!text || text.length <= 1 || text === st.lastCommitted) continue;
+    st.lastCommitted = text;
+    st.lastPartial = '';
+    const translated = await translateText(text);
+    chrome.tabs.sendMessage(tabId, {
+      type: 'AUDIO_SUBTITLE',
+      original: text,
+      translated,
+      isPartial: false,
+      engineLabel: 'TinyASR 离线流式'
+    }).catch(() => {});
+  }
+
+  const partial = (result.partial || '').trim();
+  if (partial && partial.length >= 3 && partial !== st.lastPartial && partial !== st.lastCommitted) {
+    const now = Date.now();
+    const diffLen = Math.abs(partial.length - st.lastPartial.length);
+    if (!st.partialInFlight && (now - st.lastPartialAt >= 450 || diffLen >= 16)) {
+      st.partialInFlight = true;
+      st.lastPartialAt = now;
+      st.lastPartial = partial;
+      translateText(partial)
+        .then((translated) => {
+          // 若翻译返回时已被更晚的定稿覆盖，则丢弃旧 partial
+          if (st.lastPartial !== partial) return;
+          chrome.tabs.sendMessage(tabId, {
+            type: 'AUDIO_SUBTITLE',
+            original: partial,
+            translated,
+            isPartial: true,
+            engineLabel: 'TinyASR 离线流式 · 实时'
+          }).catch(() => {});
+        })
+        .catch(() => {})
+        .finally(() => {
+          st.partialInFlight = false;
+        });
+    }
+  }
+}
+
 chrome.tabs.onRemoved.addListener((tabId) => {
+  streamStateByTab.delete(tabId);
   if (tabId === activeCaptureTabId) {
     stopTabAudioCapture();
   }
@@ -1295,13 +1673,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         case 'TEST_TRANSLATE': {
-          const translated = await translateText('Hello, welcome to VideoTrans bilingual subtitle extension.');
+          const translated = await translateText('Hello, welcome to VideoTrans bilingual subtitle extension.', {
+            allowChromeFallback: false
+          });
           sendResponse({ ok: true, translated });
           break;
         }
 
         case 'TEST_ASR': {
           const result = await testAsrConnection();
+          sendResponse(result);
+          break;
+        }
+
+        case 'SYNTHESIZE_TTS': {
+          const result = await synthesizeCustomTts({
+            text: message.text,
+            rate: message.rate,
+            voice: message.voice
+          });
           sendResponse(result);
           break;
         }
@@ -1319,7 +1709,62 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         case 'CHECK_ASR_CONFIG': {
-          await checkAsrConfig();
+          const settings = await checkAsrConfig();
+          sendResponse({
+            ok: true,
+            asrProvider: settings.asrProvider,
+            sourceLang: settings.sourceLang
+          });
+          break;
+        }
+
+        case 'TINYASR_STREAM_START': {
+          await ensureOffscreenDocument();
+          const settings = await getSettings();
+          const tabId = message.tabId || sender.tab?.id;
+          if (tabId) streamStateByTab.delete(tabId);
+          const res = await chrome.runtime.sendMessage({
+            target: 'offscreen',
+            type: 'TINYASR_STREAM_START',
+            sourceLang: message.sourceLang || settings.sourceLang || 'en'
+          });
+          sendResponse(res || { ok: false, error: '启动 TinyASR 流式会话失败' });
+          break;
+        }
+
+        case 'TINYASR_STREAM_PUSH': {
+          const tabId = message.tabId || sender.tab?.id;
+          const res = await chrome.runtime.sendMessage({
+            target: 'offscreen',
+            type: 'TINYASR_STREAM_PUSH',
+            base64: message.base64
+          });
+          if (res?.ok && tabId) {
+            handleTinyAsrStreamResult(tabId, res).catch(() => {});
+          }
+          sendResponse({ ok: Boolean(res?.ok) });
+          break;
+        }
+
+        case 'TINYASR_STREAM_STOP': {
+          const tabId = message.tabId || sender.tab?.id;
+          const res = await chrome.runtime.sendMessage({
+            target: 'offscreen',
+            type: 'TINYASR_STREAM_STOP'
+          }).catch(() => null);
+          if (res?.ok && tabId && res.commits?.length > 0) {
+            await handleTinyAsrStreamResult(tabId, res).catch(() => {});
+          }
+          if (tabId) streamStateByTab.delete(tabId);
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'TINYASR_STREAM_RESULT': {
+          const tabId = message.tabId || sender.tab?.id;
+          if (tabId) {
+            handleTinyAsrStreamResult(tabId, message).catch(() => {});
+          }
           sendResponse({ ok: true });
           break;
         }
@@ -1373,6 +1818,69 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             original: text,
             translated
           }).catch(() => {});
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'TINYASR_STATUS': {
+          await ensureOffscreenDocument();
+          const settings = await getSettings();
+          const res = await chrome.runtime.sendMessage({
+            target: 'offscreen',
+            type: 'TINYASR_STATUS',
+            sourceLang: message.sourceLang || settings.sourceLang || 'en'
+          });
+          sendResponse(res || { ok: false, error: '无法读取 TinyASR 状态' });
+          break;
+        }
+
+        case 'TINYASR_PREFETCH': {
+          await ensureOffscreenDocument();
+          const settings = await getSettings();
+          const res = await chrome.runtime.sendMessage({
+            target: 'offscreen',
+            type: 'TINYASR_PREFETCH',
+            sourceLang: message.sourceLang || settings.sourceLang || 'en'
+          });
+          sendResponse(res || { ok: false, error: '离线模型预下载失败' });
+          break;
+        }
+
+        case 'TINYASR_CLEAR_CACHE': {
+          await ensureOffscreenDocument();
+          const res = await chrome.runtime.sendMessage({
+            target: 'offscreen',
+            type: 'TINYASR_CLEAR_CACHE'
+          });
+          sendResponse(res || { ok: false, error: '清理模型缓存失败' });
+          break;
+        }
+
+        case 'TINYASR_DELETE_FILE': {
+          await ensureOffscreenDocument();
+          const res = await chrome.runtime.sendMessage({
+            target: 'offscreen',
+            type: 'TINYASR_DELETE_FILE',
+            filename: message.filename
+          });
+          sendResponse(res || { ok: false, error: '删除模型文件失败' });
+          break;
+        }
+
+        case 'TINYASR_PROGRESS': {
+          // 转发给正在播放的当前活动标签页，在视频字幕栏实时展示首次下载进度
+          const prog = message.progress;
+          if (prog && (prog.stage === 'downloading' || prog.stage === 'loading')) {
+            chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+              const activeId = tabs?.[0]?.id;
+              if (activeId) {
+                chrome.tabs.sendMessage(activeId, {
+                  type: 'TINYASR_PROGRESS',
+                  progress: prog
+                }).catch(() => {});
+              }
+            });
+          }
           sendResponse({ ok: true });
           break;
         }
