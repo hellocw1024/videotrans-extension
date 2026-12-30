@@ -23,6 +23,9 @@ zip -r "$OUT_ZIP" \
   popup.css \
   offscreen.html \
   offscreen.js \
+  tinyasr-engine.js \
+  tinyasr-worker.js \
+  vendor/tinyasr \
   icons/icon16.png \
   icons/icon48.png \
   icons/icon128.png \

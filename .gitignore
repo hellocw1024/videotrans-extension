@@ -1,10 +1,12 @@
 # macOS
 .DS_Store
 
-# Python / Local Whisper ASR
+# Python / Local Whisper ASR, NeuTTS & Index-Translate
 local_asr/.venv/
 local_asr/models/
 local_asr/__pycache__/
+local_tts/.venv/
+local_translate/models/
 **/__pycache__/
 *.py[cod]
 
