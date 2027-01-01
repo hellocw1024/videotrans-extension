@@ -457,6 +457,11 @@ function syncPresetHighlights() {
       (key === 'openai_tts' && tApiUrl.includes('api.openai.com'));
     btn.classList.toggle('active', isActive);
   });
+
+  const curApiVoice = (els.ttsApiVoice?.value || '').trim().toLowerCase();
+  document.querySelectorAll('[data-tts-voice]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.ttsVoice === curApiVoice);
+  });
 }
 
 function collectSettings() {
@@ -540,8 +545,23 @@ els.ttsApiUrl?.addEventListener('change', () => {
   saveAndBroadcast(false);
 });
 els.ttsModel?.addEventListener('change', () => saveAndBroadcast(false));
-els.ttsApiVoice?.addEventListener('change', () => saveAndBroadcast(false));
+els.ttsApiVoice?.addEventListener('input', syncPresetHighlights);
+els.ttsApiVoice?.addEventListener('change', () => {
+  syncPresetHighlights();
+  saveAndBroadcast(false);
+});
 els.ttsApiKey?.addEventListener('change', () => saveAndBroadcast(false));
+
+document.querySelectorAll('[data-tts-voice]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const v = btn.dataset.ttsVoice;
+    if (!v || !els.ttsApiVoice) return;
+    els.ttsApiVoice.value = v;
+    syncPresetHighlights();
+    saveAndBroadcast(false);
+    showStatus(`已切换 NeuTTS 音色为「${btn.textContent}」`);
+  });
+});
 
 document.querySelectorAll('[data-tts-preset]').forEach((btn) => {
   btn.addEventListener('click', () => {
@@ -593,6 +613,8 @@ els.testTtsBtn.addEventListener('click', async () => {
       const blob = new Blob([bytes], { type: res.mimeType || 'audio/wav' });
       const url = URL.createObjectURL(blob);
       const audio = new Audio(url);
+      audio.preservesPitch = true;
+      audio.playbackRate = Math.max(0.75, Math.min(2.0, Number(els.ttsRateRange.value) || 1.15));
       audio.onended = () => URL.revokeObjectURL(url);
       audio.onerror = () => URL.revokeObjectURL(url);
       audio.play().catch(() => {});

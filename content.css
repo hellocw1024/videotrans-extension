@@ -423,8 +423,158 @@ video.vt-hide-native-cue::cue {
 }
 
 .vt-x-player-btn:active,
-.vt-yt-btn:active {
+.vt-yt-btn:active,
+.vt-bili-btn:active {
   transform: scale(0.92);
+}
+
+.vt-bili-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 36px !important;
+  height: 22px !important;
+  margin: 0 2px !important;
+  padding: 0 !important;
+  border: none !important;
+  background: transparent !important;
+  cursor: pointer !important;
+  pointer-events: auto !important;
+  vertical-align: middle !important;
+  opacity: 0.92;
+  transition: opacity 0.15s ease, transform 0.12s ease;
+}
+
+.vt-bili-btn:hover {
+  opacity: 1;
+}
+
+/* 暂停视频画面文字翻译悬浮按钮（YouTube / X / B站） */
+#vt-frame-btn {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  z-index: 2147483646;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(15, 23, 42, 0.86);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: #f8fafc;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  pointer-events: auto !important;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+  opacity: 1;
+  transform: translateY(0);
+  transition: opacity 0.18s ease, transform 0.18s ease, background 0.15s ease, border-color 0.15s ease;
+}
+
+#vt-frame-btn:hover {
+  background: rgba(217, 22, 70, 0.92);
+  border-color: rgba(255, 255, 255, 0.45);
+  transform: translateY(-1px);
+}
+
+#vt-frame-btn.vt-hidden {
+  opacity: 0;
+  pointer-events: none !important;
+  transform: translateY(-4px);
+}
+
+#vt-frame-btn .vt-frame-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ff5833;
+  box-shadow: 0 0 8px rgba(255, 88, 51, 0.85);
+}
+
+/* 原位覆盖替换译文层（图片 / 暂停视频帧） */
+.vt-inplace-layer {
+  position: fixed;
+  z-index: 2147483645;
+  pointer-events: none;
+  box-sizing: border-box;
+  overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+.vt-inplace-block {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.92);
+  color: #f8fafc;
+  font-weight: 600;
+  line-height: 1.2;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.32);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  pointer-events: auto;
+  cursor: grab;
+  user-select: text;
+  overflow: hidden;
+  word-break: break-word;
+  box-sizing: border-box;
+  transition: opacity 0.15s ease, border-color 0.15s ease;
+}
+
+.vt-inplace-block:active {
+  cursor: grabbing;
+}
+
+.vt-inplace-block:hover {
+  border-color: rgba(255, 88, 51, 0.8);
+  z-index: 5;
+}
+
+.vt-inplace-layer.vt-show-orig .vt-inplace-block {
+  opacity: 0.08;
+  pointer-events: none;
+}
+
+.vt-inplace-toolbar {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 10;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  backdrop-filter: blur(8px);
+  pointer-events: auto;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+}
+
+.vt-inplace-toolbar button {
+  background: rgba(255, 255, 255, 0.12);
+  color: #f1f5f9;
+  border: none;
+  border-radius: 999px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.vt-inplace-toolbar button:hover {
+  background: rgba(255, 88, 51, 0.85);
+  color: #fff;
 }
 
 .vt-icon-badge {

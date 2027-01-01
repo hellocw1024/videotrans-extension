@@ -34,6 +34,8 @@ const DEFAULT_SETTINGS = {
 // 内存翻译缓存
 const translationCache = new Map();
 const MAX_CACHE_SIZE = 2000;
+const imageResultCache = new Map();
+const MAX_IMAGE_CACHE_SIZE = 60;
 
 // ================= IndexedDB 持久化字幕缓存（保留最近 200 条视频） =================
 const IDB_NAME = 'VideoTransDB';
@@ -718,7 +720,7 @@ async function translateImageWithGemini(imgData, settings) {
         {
           parts: [
             {
-              text: '请识别这张图片中的所有文字，并将其准确、自然地翻译成简体中文。按以下 JSON 格式返回，不要输出额外解释：{"original":"提取的原文","translated":"简体中文译文"}。如果图片中没有文字，请将 original 设为空字符串。'
+              text: '请识别这张图片中的所有文字块，翻译成自然简体中文，并给出每个文字块在图中的归一化边界框 [ymin, xmin, ymax, xmax]（范围 0-1000）。严格返回 JSON，不要 markdown 或解释：{"original":"全部原文","translated":"全部中文译文","blocks":[{"original":"块原文","translated":"块译文","bbox":[ymin,xmin,ymax,xmax]}]}。若无文字则全部留空。'
             },
             {
               inline_data: {
@@ -758,7 +760,7 @@ async function translateImageWithOpenAIVision(imgData, settings) {
           content: [
             {
               type: 'text',
-              text: '请提取这张图片中的所有文字并翻译为简体中文。严格返回 JSON：{"original":"原文","translated":"中文译文"}，不要附加任何 markdown 代码块或解释。'
+              text: '请提取这张图片中的所有文字块并翻译为简体中文，附带每块归一化边界框 [ymin, xmin, ymax, xmax]（0-1000）。严格返回 JSON：{"original":"全部原文","translated":"全部译文","blocks":[{"original":"块原文","translated":"块译文","bbox":[ymin,xmin,ymax,xmax]}]}，不要附加 markdown 代码块或解释。'
             },
             {
               type: 'image_url',
@@ -777,16 +779,52 @@ async function translateImageWithOpenAIVision(imgData, settings) {
   return parseVisionJson(raw);
 }
 
+function normalizeVisionBlocks(rawBlocks) {
+  if (!Array.isArray(rawBlocks)) return [];
+  const out = [];
+  for (const b of rawBlocks) {
+    const translated = String(b?.translated || '').trim();
+    const original = String(b?.original || '').trim();
+    const box = Array.isArray(b?.bbox) ? b.bbox.map(Number) : null;
+    if (!translated || !box || box.length !== 4 || !box.every(Number.isFinite)) continue;
+    const [ymin, xmin, ymax, xmax] = box;
+    if (ymax <= ymin || xmax <= xmin || ymin < 0 || xmin < 0 || ymax > 1050 || xmax > 1050) continue;
+    // 过滤模型返回整图范围 [0,0,1000,1000] 的无效大框，避免黑框盖满整张图
+    if (xmax - xmin > 940 && ymax - ymin > 880) continue;
+    out.push({
+      original,
+      translated,
+      coordSpace: 'norm1000',
+      bbox: [
+        Math.max(0, Math.min(1000, ymin)),
+        Math.max(0, Math.min(1000, xmin)),
+        Math.max(0, Math.min(1000, ymax)),
+        Math.max(0, Math.min(1000, xmax))
+      ]
+    });
+  }
+  return out;
+}
+
 function parseVisionJson(raw) {
-  const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+  let cleaned = (raw || '').replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+  }
   try {
     const parsed = JSON.parse(cleaned);
+    const blocks = normalizeVisionBlocks(parsed.blocks);
+    const orig = (parsed.original || blocks.map((b) => b.original).filter(Boolean).join('\n')).trim();
+    const trans = (parsed.translated || blocks.map((b) => b.translated).filter(Boolean).join('\n')).trim();
     return {
-      original: (parsed.original || '').trim(),
-      translated: (parsed.translated || '').trim()
+      original: orig,
+      translated: trans,
+      blocks
     };
   } catch (_) {
-    return { original: '', translated: cleaned };
+    return { original: '', translated: (raw || '').trim(), blocks: [] };
   }
 }
 
@@ -794,7 +832,7 @@ async function ocrWithFreeSpace(imageUrl, imgData) {
   const formData = new FormData();
   formData.append('apikey', 'helloworld');
   formData.append('OCREngine', '2'); // Engine 2 自动检测多语种并支持西文/数字/常用符号
-  formData.append('isOverlayRequired', 'false');
+  formData.append('isOverlayRequired', 'true');
 
   if (imageUrl && !imageUrl.startsWith('data:') && imageUrl.startsWith('http')) {
     formData.append('url', imageUrl);
@@ -802,10 +840,14 @@ async function ocrWithFreeSpace(imageUrl, imgData) {
     formData.append('base64Image', imgData.dataUrl);
   }
 
-  const res = await fetch('https://api.ocr.space/parse/image', {
-    method: 'POST',
-    body: formData
-  });
+  const res = await fetchWithTimeout(
+    'https://api.ocr.space/parse/image',
+    {
+      method: 'POST',
+      body: formData
+    },
+    6000
+  );
   if (!res.ok) {
     throw new Error(`免费 OCR 服务请求失败 (HTTP ${res.status})`);
   }
@@ -814,19 +856,231 @@ async function ocrWithFreeSpace(imageUrl, imgData) {
     const errMsg = Array.isArray(data.ErrorMessage) ? data.ErrorMessage.join('; ') : data.ErrorMessage;
     throw new Error(`图片文字识别失败：${errMsg || '请尝试配置 Gemini / GPT-4o-mini 视觉模型'}`);
   }
-  const text = (data.ParsedResults || [])
+  const parsedResults = Array.isArray(data.ParsedResults) ? data.ParsedResults : [];
+  const text = parsedResults
     .map(r => r.ParsedText || '')
     .join('\n')
     .replace(/\r/g, '')
     .trim();
-  return text;
+
+  // 提取逐行像素级边界框，用于将中文译文直接覆盖替换在图片原文位置
+  const lineBoxes = [];
+  for (const pr of parsedResults) {
+    const lines = pr?.TextOverlay?.Lines;
+    if (!Array.isArray(lines)) continue;
+    for (const line of lines) {
+      const lineText = String(line?.LineText || '').replace(/\s+/g, ' ').trim();
+      const words = Array.isArray(line?.Words) ? line.Words : [];
+      if (!lineText || words.length === 0) continue;
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const w of words) {
+        const l = Number(w.Left);
+        const t = Number(w.Top);
+        const wd = Number(w.Width);
+        const ht = Number(w.Height);
+        if (!Number.isFinite(l) || !Number.isFinite(t) || !Number.isFinite(wd) || !Number.isFinite(ht)) continue;
+        minX = Math.min(minX, l);
+        minY = Math.min(minY, t);
+        maxX = Math.max(maxX, l + wd);
+        maxY = Math.max(maxY, t + ht);
+      }
+      if (Number.isFinite(minX) && maxX > minX && maxY > minY) {
+        lineBoxes.push({
+          original: lineText,
+          left: minX,
+          top: minY,
+          width: maxX - minX,
+          height: maxY - minY
+        });
+      }
+    }
+  }
+  return { text, lineBoxes };
+}
+
+async function translateImageWithIndexTranslateVision(imgData, settings) {
+  const url = (settings.translateApiUrl || 'http://127.0.0.1:8000/v1/chat/completions').trim();
+  const headers = { 'Content-Type': 'application/json' };
+  const apiKey = (settings.translateApiKey || '').trim();
+  if (apiKey && apiKey.toUpperCase() !== 'EMPTY') {
+    headers['Authorization'] = `Bearer ${apiKey}`;
+  }
+  const res = await fetchWithTimeout(
+    url,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: (settings.translateModel || 'IndexTeam/Index-Translate-2B').trim(),
+        temperature: 0,
+        max_tokens: 512,
+        repeat_penalty: 1.18,
+        frequency_penalty: 0.35,
+        chat_template_kwargs: { enable_thinking: false },
+        messages: [
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'image_url',
+                image_url: { url: imgData.dataUrl }
+              },
+              {
+                type: 'text',
+                text: '仅识别并翻译图片中实际出现的文字为简体中文。严禁描述图片画面、人物、物体或场景！只逐行输出文字对应的中文译文，不要重复，不要输出 JSON 或任何解释。'
+              }
+            ]
+          }
+        ]
+      })
+    },
+    30000
+  );
+  if (!res.ok) {
+    throw new Error(`INDEX_VISION_UNAVAILABLE:${res.status}`);
+  }
+  const data = await res.json();
+  const raw = stripThinkingBlocks(data?.choices?.[0]?.message?.content || '');
+  // 清洗 2B 小模型偶发尾行重复
+  const dedupLines = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const clean = line.trim();
+    if (!clean) continue;
+    if (dedupLines.length > 0 && dedupLines[dedupLines.length - 1] === clean) continue;
+    dedupLines.push(clean);
+  }
+  const translated = dedupLines.join('\n').trim();
+  return { original: '', translated, blocks: [] };
+}
+
+let localMacOcrAliveCache = { checkedAt: 0, alive: false };
+
+async function isLocalMacOcrAlive() {
+  const now = Date.now();
+  if (now - localMacOcrAliveCache.checkedAt < 30000) {
+    return localMacOcrAliveCache.alive;
+  }
+  try {
+    const res = await fetchWithTimeout('http://127.0.0.1:8766/health', {}, 500);
+    if (res.ok) {
+      const data = await res.json().catch(() => ({}));
+      localMacOcrAliveCache = { checkedAt: now, alive: Boolean(data?.mac_ocr) };
+      return localMacOcrAliveCache.alive;
+    }
+  } catch (_) {}
+  localMacOcrAliveCache = { checkedAt: now, alive: false };
+  return false;
+}
+
+async function ocrWithLocalMacVision(imgData) {
+  if (!imgData?.base64) return null;
+  const res = await fetchWithTimeout(
+    'http://127.0.0.1:8766/v1/ocr',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        base64: imgData.base64,
+        mime_type: imgData.mimeType || 'image/jpeg'
+      })
+    },
+    8000
+  );
+  if (!res.ok) return null;
+  const data = await res.json();
+  if (!data?.ok) return null;
+  return {
+    text: String(data.text || '').trim(),
+    lineBoxes: Array.isArray(data.lineBoxes) ? data.lineBoxes : [],
+    width: Number(data.width) || 0,
+    height: Number(data.height) || 0
+  };
+}
+
+function isNonTranslatableOcrLine(str) {
+  const s = String(str || '').trim();
+  if (!s || s.length <= 1) return true;
+  // 纯数字、时间码、价格、百分比、@用户名、纯符号或 URL 无需送大模型翻译
+  if (/^[\d\s.,:%$€£¥+\-*/=<>()[\]{}|•·!?@#&_~]+$/.test(s)) return true;
+  if (/^@[\w.-]+$/.test(s)) return true;
+  if (/^https?:\/\/\S+$/i.test(s)) return true;
+  const zhCount = (s.match(/[\u4e00-\u9fa5]/g) || []).length;
+  if (zhCount / s.length > 0.65) return true;
+  return false;
+}
+
+async function translateOcrLinesFast(lineTexts, settings) {
+  const resultMap = {};
+  const toTranslate = [];
+  const seen = new Set();
+
+  for (const raw of lineTexts) {
+    const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!clean) continue;
+    if (isNonTranslatableOcrLine(clean)) {
+      resultMap[clean] = clean;
+      continue;
+    }
+    const cacheKey = `${settings.translateProvider}:${settings.translateModel}:${clean}`;
+    if (translationCache.has(cacheKey)) {
+      resultMap[clean] = translationCache.get(cacheKey);
+      continue;
+    }
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      toTranslate.push(clean);
+    }
+  }
+
+  if (toTranslate.length === 0) return resultMap;
+
+  // 本地 Index-Translate 2B (4 槽位 Metal 并发)：直接 4 路并发翻译短行，免去 JSON 批量解析失败重试，提速 3-5 倍
+  if (settings.translateProvider === 'index_translate_2b') {
+    const CONCURRENCY = 4;
+    let idx = 0;
+    const worker = async () => {
+      while (idx < toTranslate.length) {
+        const cur = toTranslate[idx++];
+        try {
+          const zh = await translateWithIndexTranslate(cur, settings);
+          if (zh) {
+            const cacheKey = `${settings.translateProvider}:${settings.translateModel}:${cur}`;
+            setCache(cacheKey, zh);
+            resultMap[cur] = zh;
+          }
+        } catch (_) {}
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, toTranslate.length) }, worker));
+    return resultMap;
+  }
+
+  const batchMap = await translateBatch(toTranslate);
+  Object.assign(resultMap, batchMap);
+  return resultMap;
 }
 
 async function translateImage(imageUrl) {
   if (!imageUrl) throw new Error('无效的图片地址');
   const settings = await getSettings();
 
-  // 1. 若用户配置了 Gemini API，优先用多模态直翻（速度快、支持中英日韩任意排版）
+  const imgCacheKey = !imageUrl.startsWith('data:')
+    ? `${settings.translateProvider}:${settings.translateModel}:${imageUrl}`
+    : '';
+  if (imgCacheKey && imageResultCache.has(imgCacheKey)) {
+    return imageResultCache.get(imgCacheKey);
+  }
+  const cacheAndReturn = (result) => {
+    if (imgCacheKey && result && (result.translated || result.blocks?.length)) {
+      if (imageResultCache.size >= MAX_IMAGE_CACHE_SIZE) {
+        imageResultCache.delete(imageResultCache.keys().next().value);
+      }
+      imageResultCache.set(imgCacheKey, result);
+    }
+    return result;
+  };
+
+  // 1. 若用户配置了 Gemini API，优先用多模态直翻（速度快、支持中英日韩任意排版与原位坐标）
   if (settings.translateProvider === 'gemini' && settings.translateApiKey) {
     const imgData = await fetchImageAsBase64(imageUrl);
     const res = await translateImageWithGemini(imgData, settings);
@@ -853,26 +1107,101 @@ async function translateImage(imageUrl) {
     }
   }
 
-  // 3. 默认免费路线：免费 OCR 提取文字 + 当前文本翻译引擎
+  // 3. 优先本机 macOS 原生 Vision.framework 离线多语种 OCR（毫秒级 + 全语种精准像素框）；不可用时回退云端 ocr.space 与 Index-Translate 离线视觉
   let imgData = null;
   if (imageUrl.startsWith('data:')) {
     imgData = await fetchImageAsBase64(imageUrl);
   }
-  let original = '';
-  try {
-    original = await ocrWithFreeSpace(imageUrl, imgData);
-  } catch (err) {
-    // 若远端 URL 无法被 OCR 服务器直连（例如带鉴权的 X 图片），改为本地拉取 Base64 上传
-    if (!imgData) {
-      imgData = await fetchImageAsBase64(imageUrl);
-      original = await ocrWithFreeSpace('', imgData);
-    } else {
-      throw err;
+  let ocrResult = { text: '', lineBoxes: [], width: 0, height: 0 };
+  let usedMacVision = false;
+
+  if (await isLocalMacOcrAlive()) {
+    try {
+      if (!imgData) imgData = await fetchImageAsBase64(imageUrl);
+      const macRes = await ocrWithLocalMacVision(imgData);
+      if (macRes && (macRes.text || macRes.lineBoxes.length > 0)) {
+        ocrResult = macRes;
+        usedMacVision = true;
+      }
+    } catch (_) {}
+  }
+
+  const tryLocalIndexVision = async () => {
+    const targetSettings =
+      settings.translateProvider === 'index_translate_2b'
+        ? settings
+        : (await isLocalIndexTranslateAlive())
+          ? {
+              ...settings,
+              translateApiUrl: 'http://127.0.0.1:8000/v1/chat/completions',
+              translateModel: 'IndexTeam/Index-Translate-2B',
+              translateApiKey: ''
+            }
+          : null;
+    if (!targetSettings) return null;
+    try {
+      if (!imgData) imgData = await fetchImageAsBase64(imageUrl);
+      const offlineRes = await translateImageWithIndexTranslateVision(imgData, targetSettings);
+      if (offlineRes.translated) {
+        return { ...offlineRes, engine: 'Index-Translate 2B 本地离线视觉' };
+      }
+    } catch (_) {}
+    return null;
+  };
+
+  if (!usedMacVision) {
+    try {
+      ocrResult = await ocrWithFreeSpace(imageUrl, imgData);
+    } catch (err) {
+      // 断网或 ocr.space 不可达时：自动交由本机 Index-Translate 2B 离线视觉直译
+      const offlineFallback = await tryLocalIndexVision();
+      if (offlineFallback) return offlineFallback;
+
+      // 若远端 URL 无法被 OCR 服务器直连（例如带鉴权的 X 图片），改为本地拉取 Base64 上传
+      if (!imgData) {
+        imgData = await fetchImageAsBase64(imageUrl);
+        ocrResult = await ocrWithFreeSpace('', imgData);
+      } else {
+        throw err;
+      }
     }
   }
 
+  const original = ocrResult.text || '';
   if (!original) {
-    throw new Error('未在图片中检测到可识别文字（复杂艺术字或日韩竖排建议在设置中填入 Gemini Key）');
+    const offlineFallback = await tryLocalIndexVision();
+    if (offlineFallback) return offlineFallback;
+    throw new Error('未在图片中检测到可识别文字（复杂艺术字或日韩竖排建议启用本地 Index-Translate 视觉或 Gemini）');
+  }
+
+  // 若 OCR 返回了逐行坐标，过滤纯数字/@句柄后并发极速翻译，原位覆盖替换
+  if (Array.isArray(ocrResult.lineBoxes) && ocrResult.lineBoxes.length > 0) {
+    const lineTexts = ocrResult.lineBoxes.map((b) => b.original);
+    const transMap = await translateOcrLinesFast(lineTexts, settings);
+    const blocks = [];
+    for (const lb of ocrResult.lineBoxes) {
+      const cleanOrig = String(lb.original || '').replace(/\s+/g, ' ').trim();
+      const zh = (transMap[cleanOrig] || '').trim();
+      if (!zh) continue;
+      // 如果原文就是纯数字/纯中文且未发生变化，不需要盖一层多余遮罩
+      if (zh === cleanOrig && isNonTranslatableOcrLine(cleanOrig)) continue;
+      blocks.push({
+        original: cleanOrig,
+        translated: zh,
+        coordSpace: 'pixel',
+        rect: { left: lb.left, top: lb.top, width: lb.width, height: lb.height }
+      });
+    }
+    const joinedOrig = lineTexts.join('\n');
+    const joinedZh = blocks.map((b) => b.translated).join('\n') || (await translateText(joinedOrig));
+    return cacheAndReturn({
+      original: joinedOrig,
+      translated: joinedZh,
+      blocks,
+      srcWidth: ocrResult.width || 0,
+      srcHeight: ocrResult.height || 0,
+      engine: usedMacVision ? 'macOS Vision 本地极速 OCR + 翻译' : 'OCR 坐标定位 + 翻译'
+    });
   }
 
   // 保留换行分段翻译
@@ -880,11 +1209,12 @@ async function translateImage(imageUrl) {
   const joined = lines.join('\n');
   const translated = await translateText(joined);
 
-  return {
+  return cacheAndReturn({
     original: joined,
     translated,
+    blocks: [],
     engine: '免费 OCR + 翻译'
-  };
+  });
 }
 
 // ================= 直接音频分片 ASR（供 content.js 无权限弹窗一键捕获使用） =================
@@ -1467,13 +1797,12 @@ async function synthesizeCustomTts({ text, rate, voice }) {
     headers['Authorization'] = `Bearer ${settings.ttsApiKey}`;
   }
 
-  const speed = Math.max(0.5, Math.min(2.0, Number(rate) || Number(settings.ttsRate) || 1.15));
   const payload = {
     model: (settings.ttsModel || 'neutts-mini-1').trim(),
     input: cleanText,
     voice: (voice || settings.ttsApiVoice || 'mei').trim(),
     language: 'zh',
-    speed,
+    speed: 1.0,
     response_format: 'wav'
   };
 
@@ -1669,6 +1998,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case 'TRANSLATE_IMAGE': {
           const result = await translateImage(message.srcUrl);
           sendResponse({ ok: true, ...result });
+          break;
+        }
+
+        case 'CAPTURE_VISIBLE_TAB': {
+          const winId = sender.tab?.windowId;
+          const dataUrl = await new Promise((resolve, reject) => {
+            chrome.tabs.captureVisibleTab(winId, { format: 'jpeg', quality: 88 }, (url) => {
+              if (chrome.runtime.lastError || !url) {
+                reject(new Error(chrome.runtime.lastError?.message || '截取当前视频画面失败'));
+              } else {
+                resolve(url);
+              }
+            });
+          });
+          sendResponse({ ok: true, dataUrl });
           break;
         }
 

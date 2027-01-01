@@ -5,6 +5,7 @@
   const HOST = location.hostname;
   const IS_YOUTUBE = HOST.includes('youtube.com') || HOST.includes('youtube-nocookie.com');
   const IS_X = HOST === 'x.com' || HOST.endsWith('.x.com') || HOST.includes('twitter.com');
+  const IS_BILIBILI = HOST === 'bilibili.com' || HOST.endsWith('.bilibili.com');
 
   // ================= 注入 MAIN world 拦截器（仅限需要网络字幕/视频源拦截的平台） =================
   function injectHookScript() {
@@ -15,7 +16,7 @@
       (document.head || document.documentElement).appendChild(script);
     } catch (_) {}
   }
-  if (IS_YOUTUBE || IS_X) {
+  if (IS_YOUTUBE || IS_X || IS_BILIBILI) {
     injectHookScript();
   }
 
@@ -38,7 +39,7 @@
     imageTranslateHover: true
   };
 
-  const SITE_POS_KEY = IS_YOUTUBE ? 'youtube' : IS_X ? 'x' : 'default';
+  const SITE_POS_KEY = IS_YOUTUBE ? 'youtube' : IS_X ? 'x' : IS_BILIBILI ? 'bilibili' : 'default';
   const SUBTITLE_THEMES = ['netflix', 'cinema', 'glass', 'yellow'];
   const SUBTITLE_THEME_LABELS = {
     netflix: '胶囊',
@@ -50,7 +51,12 @@
   let currentVideoCacheKey = '';
 
   let interceptedCues = [];
+  let interceptedCuesVideo = null;
   let activeVideo = null;
+  let autoAsrSuppressedVideo = null;
+  const autoAsrAttemptedVideos = new WeakSet();
+  let autoAsrCandidateVideo = null;
+  let autoAsrCandidateSince = 0;
   let audioCapturing = false;
   let directCaptureActive = false;
   let directCaptureState = {
@@ -411,6 +417,8 @@
           activeTtsAudio = audio;
           activeTtsAudioUrl = url;
           audio.volume = 1.0;
+          audio.preservesPitch = true;
+          audio.playbackRate = Math.max(0.75, Math.min(2.0, Number(rate) || 1.15));
           audio.onended = onFinish;
           audio.onerror = onFinish;
           duckVideoVolume(video || activeVideo);
@@ -549,6 +557,12 @@
         host = v.closest('.html5-video-player') || document.querySelector('#movie_player') || v.parentElement;
       } else if (IS_X) {
         host = getXPlayerRoot(v) || v.parentElement;
+      } else if (IS_BILIBILI) {
+        host =
+          v.closest('.bpx-player-video-area') ||
+          v.closest('.bilibili-player-video-wrap') ||
+          document.querySelector('.bpx-player-video-area, .bilibili-player-video-wrap') ||
+          v.parentElement;
       } else {
         let cur = v.parentElement;
         while (cur && cur !== document.body && cur !== document.documentElement) {
@@ -839,6 +853,11 @@
           ytCap.style.pointerEvents = '';
         }
       }
+      if (IS_BILIBILI) {
+        document.querySelectorAll('.bpx-player-subtitle-panel-wrap, .bilibili-player-video-subtitle').forEach((el) => {
+          el.classList.remove('vt-native-cap-hidden');
+        });
+      }
       if (hiddenCueVideo) {
         hiddenCueVideo.classList.remove('vt-hide-native-cue');
         hiddenCueVideo = null;
@@ -862,6 +881,15 @@
       if (ytCap) {
         ytCap.style.opacity = '0';
         ytCap.style.pointerEvents = 'none';
+      }
+    }
+
+    if (IS_BILIBILI) {
+      const biliWrap = document.querySelector('.bpx-player-subtitle-panel-wrap, .bilibili-player-video-subtitle');
+      if (biliWrap) {
+        syncOverlayToNativeCaptionRect(biliWrap);
+        biliWrap.classList.add('vt-native-cap-hidden');
+        hiddenNativeCapEls.add(biliWrap);
       }
     }
 
@@ -1269,6 +1297,7 @@
 
     const buttons = root.querySelectorAll('button:not([data-vt-player-btn="1"])');
     for (const btn of buttons) {
+      if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
       const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''} ${btn.getAttribute('data-testid') || ''}`.trim();
       const text = (btn.textContent || '').trim();
       if (/closed\s*caption|captions?|subtitles?|隐藏式字幕|字幕/i.test(label) || /^cc$/i.test(text)) {
@@ -1302,14 +1331,49 @@
     return parts.join(' ').trim();
   }
 
+  function hasReadableCaptionTrack(video) {
+    if (!video || !video.textTracks || video.textTracks.length === 0) return false;
+    for (let i = 0; i < video.textTracks.length; i++) {
+      const t = video.textTracks[i];
+      if (!t.kind || t.kind === 'captions' || t.kind === 'subtitles') {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function hasXNativeSubtitles(video) {
     if (!IS_X) return false;
     const v = video || pickBestVideo();
+    const hasOwnIntercepted =
+      interceptedCues.length > 0 && (!interceptedCuesVideo || interceptedCuesVideo === v);
     return (
-      interceptedCues.length > 0 ||
-      Boolean(v?.textTracks && v.textTracks.length > 0) ||
+      hasOwnIntercepted ||
+      hasReadableCaptionTrack(v) ||
       Boolean(findXCaptionButton(v)) ||
       Boolean(getXDomCaptionText(v))
+    );
+  }
+
+  function getBilibiliDomCaptionText() {
+    if (!IS_BILIBILI) return '';
+    const nodes = document.querySelectorAll('.bpx-player-subtitle-panel-text, .bilibili-player-video-subtitle-item-text');
+    if (!nodes || nodes.length === 0) return '';
+    return Array.from(nodes)
+      .map((el) => (el.textContent || '').trim())
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function hasBilibiliNativeSubtitles(video) {
+    if (!IS_BILIBILI) return false;
+    const v = video || pickBestVideo();
+    return (
+      interceptedCues.length > 0 ||
+      hasReadableCaptionTrack(v) ||
+      Boolean(getBilibiliDomCaptionText())
     );
   }
 
@@ -1326,7 +1390,7 @@
   }
 
   async function syncSubtitles() {
-    if (!settings.enabled || settings.mode === 'audio' || audioCapturing) return;
+    if (!settings.enabled || audioCapturing) return;
 
     const video = pickBestVideo();
     if (!video) return;
@@ -1342,9 +1406,11 @@
         const src = resolvePretranscribeSource(video);
         if (src && pretranscribedCache.has(src.cacheKey)) {
           interceptedCues = pretranscribedCache.get(src.cacheKey) || [];
+          interceptedCuesVideo = video;
           currentVideoCacheKey = src.cacheKey;
         } else {
           interceptedCues = [];
+          interceptedCuesVideo = null;
         }
       }
     }
@@ -1352,7 +1418,36 @@
 
     if (IS_X) {
       ensureNativeTracksReadable(video);
+
+      // X 无字幕视频自动启用语音识别：在用户有声播放（非静音自动滚动）且未手动关闭时自动触发
+      if (
+        settings.mode !== 'subtitle' &&
+        !directCaptureActive &&
+        !isPretranscribing &&
+        !video.paused &&
+        !video.ended &&
+        !video.muted &&
+        video.volume > 0 &&
+        video.readyState >= 2 &&
+        autoAsrSuppressedVideo !== video &&
+        !autoAsrAttemptedVideos.has(video) &&
+        (settings.mode === 'audio' || !hasXNativeSubtitles(video))
+      ) {
+        if (autoAsrCandidateVideo !== video) {
+          autoAsrCandidateVideo = video;
+          autoAsrCandidateSince = Date.now();
+        } else if (Date.now() - autoAsrCandidateSince >= 800) {
+          autoAsrAttemptedVideos.add(video);
+          startAutoAudioCapture(video).catch(() => {});
+          return;
+        }
+      } else if (autoAsrCandidateVideo === video && (video.paused || video.muted || hasXNativeSubtitles(video))) {
+        autoAsrCandidateVideo = null;
+        autoAsrCandidateSince = 0;
+      }
     }
+
+    if (settings.mode === 'audio') return;
 
     const now = video.currentTime;
     let currentText = '';
@@ -1399,6 +1494,11 @@
     if (!currentText && IS_X) {
       currentText = getXDomCaptionText(video);
       if (currentText) sourceLabel = 'X 实时字幕 · 双语';
+    }
+
+    if (!currentText && IS_BILIBILI) {
+      currentText = getBilibiliDomCaptionText();
+      if (currentText) sourceLabel = 'B站原生字幕 · 双语';
     }
 
     if (!currentText) {
@@ -1459,7 +1559,344 @@
   let imgHoverBtn = null;
   let imgCardEl = null;
   let hoveredImgSrc = '';
+  let hoveredImgEl = null;
   let hideImgBtnTimer = null;
+  let inPlaceLayerEl = null;
+  let inPlaceTargetEl = null;
+
+  function removeInPlaceLayer() {
+    if (inPlaceLayerEl) {
+      inPlaceLayerEl.remove();
+      inPlaceLayerEl = null;
+    }
+    inPlaceTargetEl = null;
+  }
+
+  // 计算 <video> / <img> 在 object-fit: contain 下的真实画面内容矩形（扣除左右/上下黑边）
+  function getMediaContentRect(el) {
+    if (!el || typeof el.getBoundingClientRect !== 'function') {
+      return { left: 0, top: 0, width: 0, height: 0 };
+    }
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return r;
+
+    const natW = el.tagName === 'VIDEO' ? el.videoWidth : el.naturalWidth;
+    const natH = el.tagName === 'VIDEO' ? el.videoHeight : el.naturalHeight;
+    if (!natW || !natH) return r;
+
+    const fit = (window.getComputedStyle(el).objectFit || 'contain').toLowerCase();
+    // <video> 默认渲染为 contain，即使 computedStyle 为 fill 但实际画面仍按比例居中留黑边
+    const isContain = fit === 'contain' || fit === 'scale-down' || (el.tagName === 'VIDEO' && fit !== 'cover');
+    if (!isContain) return r;
+
+    const elRatio = r.width / r.height;
+    const natRatio = natW / natH;
+    if (Math.abs(elRatio - natRatio) < 0.015) return r;
+
+    let contentW = r.width;
+    let contentH = r.height;
+    if (natRatio < elRatio) {
+      contentH = r.height;
+      contentW = r.height * natRatio;
+    } else {
+      contentW = r.width;
+      contentH = r.width / natRatio;
+    }
+    return {
+      left: r.left + (r.width - contentW) / 2,
+      top: r.top + (r.height - contentH) / 2,
+      width: contentW,
+      height: contentH
+    };
+  }
+
+  function syncInPlaceLayerRect() {
+    if (!inPlaceLayerEl || !inPlaceTargetEl) return;
+    if (!document.contains(inPlaceTargetEl)) {
+      removeInPlaceLayer();
+      return;
+    }
+    const r = getMediaContentRect(inPlaceTargetEl);
+    if (r.width < 40 || r.height < 40) {
+      inPlaceLayerEl.style.display = 'none';
+      return;
+    }
+    inPlaceLayerEl.style.display = 'block';
+    inPlaceLayerEl.style.left = `${r.left}px`;
+    inPlaceLayerEl.style.top = `${r.top}px`;
+    inPlaceLayerEl.style.width = `${r.width}px`;
+    inPlaceLayerEl.style.height = `${r.height}px`;
+  }
+
+  window.addEventListener('scroll', syncInPlaceLayerRect, true);
+  window.addEventListener('resize', syncInPlaceLayerRect);
+
+  function positionImageCardNearTarget(targetEl) {
+    if (!imgCardEl || !targetEl) return;
+    const r = targetEl.getBoundingClientRect();
+    if (r.width < 20 || r.height < 20) return;
+    const cardW = 360;
+    const margin = 12;
+    let left = r.right + margin;
+    if (left + cardW > window.innerWidth - 10) {
+      left = Math.max(10, r.left - cardW - margin);
+    }
+    const top = Math.max(12, Math.min(window.innerHeight - 260, r.top));
+    imgCardEl.style.left = `${Math.round(left)}px`;
+    imgCardEl.style.top = `${Math.round(top)}px`;
+    imgCardEl.style.right = 'auto';
+  }
+
+  // 离线采样目标图/截帧的 Canvas 像素，供原位译文块吸取周边真实底色
+  function buildColorSamplerCanvas(targetEl, dataUrl) {
+    return new Promise((resolve) => {
+      const sampleFromSource = (imgOrVideo, w, h) => {
+        try {
+          const maxDim = 320;
+          const scale = Math.min(1, maxDim / Math.max(w, h));
+          const cw = Math.max(8, Math.round(w * scale));
+          const ch = Math.max(8, Math.round(h * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = cw;
+          canvas.height = ch;
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          ctx.drawImage(imgOrVideo, 0, 0, cw, ch);
+          // 触发一次 getImageData 验证未受跨域污染
+          const imgData = ctx.getImageData(0, 0, cw, ch);
+          resolve({ data: imgData.data, width: cw, height: ch });
+        } catch (_) {
+          resolve(null);
+        }
+      };
+
+      if (dataUrl && dataUrl.startsWith('data:')) {
+        const img = new Image();
+        img.onload = () => sampleFromSource(img, img.naturalWidth || img.width, img.naturalHeight || img.height);
+        img.onerror = () => resolve(null);
+        img.src = dataUrl;
+        return;
+      }
+
+      if (targetEl && targetEl.tagName === 'VIDEO' && targetEl.videoWidth > 0) {
+        sampleFromSource(targetEl, targetEl.videoWidth, targetEl.videoHeight);
+        return;
+      }
+      if (targetEl && targetEl.tagName === 'IMG' && targetEl.naturalWidth > 0) {
+        sampleFromSource(targetEl, targetEl.naturalWidth, targetEl.naturalHeight);
+        return;
+      }
+      resolve(null);
+    });
+  }
+
+  // 采样文字块四条边缘像素的中位底色，自动匹配高对比文字色（深底白字 / 浅底黑字）
+  function sampleBoxAdaptiveColors(sampler, leftPct, topPct, widthPct, heightPct) {
+    if (!sampler) return null;
+    const { data, width, height } = sampler;
+    const x0 = Math.max(0, Math.min(width - 1, Math.floor((leftPct / 100) * width)));
+    const y0 = Math.max(0, Math.min(height - 1, Math.floor((topPct / 100) * height)));
+    const x1 = Math.max(x0, Math.min(width - 1, Math.ceil(((leftPct + widthPct) / 100) * width)));
+    const y1 = Math.max(y0, Math.min(height - 1, Math.ceil(((topPct + heightPct) / 100) * height)));
+
+    const rs = [], gs = [], bs = [];
+    const pushPx = (x, y) => {
+      const idx = (y * width + x) * 4;
+      if (data[idx + 3] < 40) return;
+      rs.push(data[idx]);
+      gs.push(data[idx + 1]);
+      bs.push(data[idx + 2]);
+    };
+
+    const stepX = Math.max(1, Math.floor((x1 - x0) / 12));
+    const stepY = Math.max(1, Math.floor((y1 - y0) / 6));
+    for (let x = x0; x <= x1; x += stepX) {
+      pushPx(x, y0);
+      pushPx(x, y1);
+    }
+    for (let y = y0; y <= y1; y += stepY) {
+      pushPx(x0, y);
+      pushPx(x1, y);
+    }
+    if (rs.length === 0) return null;
+
+    const median = (arr) => {
+      arr.sort((a, b) => a - b);
+      return arr[Math.floor(arr.length / 2)];
+    };
+    const r = median(rs);
+    const g = median(gs);
+    const b = median(bs);
+    const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    const isLight = luma >= 145;
+    return {
+      bg: `rgba(${r}, ${g}, ${b}, ${isLight ? 0.94 : 0.91})`,
+      fg: isLight ? '#0f172a' : '#f8fafc',
+      border: isLight ? 'rgba(15, 23, 42, 0.16)' : 'rgba(255, 255, 255, 0.2)'
+    };
+  }
+
+  function enableInPlaceBlockDrag(boxEl, layerEl) {
+    let dragging = false;
+    let startX = 0, startY = 0, origLeftPx = 0, origTopPx = 0;
+    boxEl.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      dragging = true;
+      startX = e.clientX;
+      startY = e.clientY;
+      const lr = layerEl.getBoundingClientRect();
+      const br = boxEl.getBoundingClientRect();
+      origLeftPx = br.left - lr.left;
+      origTopPx = br.top - lr.top;
+    });
+    window.addEventListener('mousemove', (e) => {
+      if (!dragging) return;
+      const lr = layerEl.getBoundingClientRect();
+      if (lr.width <= 0 || lr.height <= 0) return;
+      const nx = Math.max(0, Math.min(lr.width - boxEl.offsetWidth, origLeftPx + (e.clientX - startX)));
+      const ny = Math.max(0, Math.min(lr.height - boxEl.offsetHeight, origTopPx + (e.clientY - startY)));
+      boxEl.style.left = `${(nx / lr.width) * 100}%`;
+      boxEl.style.top = `${(ny / lr.height) * 100}%`;
+    });
+    window.addEventListener('mouseup', () => {
+      dragging = false;
+    });
+  }
+
+  async function renderInPlaceTranslation(targetEl, res, captureMeta = null) {
+    removeInPlaceLayer();
+    const blocks = Array.isArray(res?.blocks) ? res.blocks : [];
+    if (!targetEl || blocks.length === 0) return false;
+    const rect = getMediaContentRect(targetEl);
+    if (rect.width < 80 || rect.height < 50) return false;
+
+    const sampler = await buildColorSamplerCanvas(targetEl, captureMeta?.dataUrl || '');
+
+    const srcW =
+      res?.srcWidth ||
+      captureMeta?.width ||
+      targetEl.naturalWidth ||
+      targetEl.videoWidth ||
+      rect.width;
+    const srcH =
+      res?.srcHeight ||
+      captureMeta?.height ||
+      targetEl.naturalHeight ||
+      targetEl.videoHeight ||
+      rect.height;
+
+    const layer = document.createElement('div');
+    layer.className = 'vt-inplace-layer';
+    layer.style.left = `${rect.left}px`;
+    layer.style.top = `${rect.top}px`;
+    layer.style.width = `${rect.width}px`;
+    layer.style.height = `${rect.height}px`;
+
+    let renderedCount = 0;
+    for (const b of blocks) {
+      const zh = String(b?.translated || '').trim();
+      if (!zh) continue;
+      let leftPct = 0, topPct = 0, widthPct = 0, heightPct = 0;
+      if (b.coordSpace === 'norm1000' && Array.isArray(b.bbox) && b.bbox.length === 4) {
+        const [ymin, xmin, ymax, xmax] = b.bbox;
+        topPct = ymin / 10;
+        leftPct = xmin / 10;
+        widthPct = Math.max(4, (xmax - xmin) / 10);
+        heightPct = Math.max(2.5, (ymax - ymin) / 10);
+      } else if (b.coordSpace === 'pixel' && b.rect && srcW > 0 && srcH > 0) {
+        leftPct = (b.rect.left / srcW) * 100;
+        topPct = (b.rect.top / srcH) * 100;
+        widthPct = Math.max(4, (b.rect.width / srcW) * 100);
+        heightPct = Math.max(2.5, (b.rect.height / srcH) * 100);
+      } else {
+        continue;
+      }
+
+      // 严格约束在真实画面边界 [0%, 100%] 内，绝不溢出截图边界
+      const clampedLeft = Math.max(0, Math.min(96, leftPct));
+      const clampedTop = Math.max(0, Math.min(96, topPct));
+      const clampedWidth = Math.max(4, Math.min(100 - clampedLeft, widthPct));
+      const clampedHeight = Math.max(2.5, Math.min(100 - clampedTop, heightPct));
+
+      const boxEl = document.createElement('div');
+      boxEl.className = 'vt-inplace-block';
+      boxEl.style.left = `${clampedLeft}%`;
+      boxEl.style.top = `${clampedTop}%`;
+      boxEl.style.width = `${clampedWidth}%`;
+      boxEl.style.minHeight = `${clampedHeight}%`;
+
+      const boxPxW = (clampedWidth / 100) * rect.width;
+      const boxPxH = (clampedHeight / 100) * rect.height;
+      // 结合框高与框宽自适应字号，确保译文完整贴合原文字区域
+      const byHeight = Math.round(boxPxH * 0.64);
+      const byWidth = zh.length > 0 ? Math.floor((boxPxW - 10) / Math.max(1, zh.length * 0.92)) : byHeight;
+      const fontSize = Math.max(10, Math.min(20, Math.min(byHeight, Math.max(11, byWidth))));
+      boxEl.style.fontSize = `${fontSize}px`;
+      const adaptive = sampleBoxAdaptiveColors(sampler, clampedLeft, clampedTop, clampedWidth, clampedHeight);
+      if (adaptive) {
+        boxEl.style.background = adaptive.bg;
+        boxEl.style.color = adaptive.fg;
+        boxEl.style.borderColor = adaptive.border;
+      }
+      boxEl.textContent = zh;
+      if (b.original) {
+        boxEl.title = `原文：${b.original}（可拖动微调位置）`;
+      }
+      enableInPlaceBlockDrag(boxEl, layer);
+      boxEl.addEventListener('click', (e) => e.stopPropagation());
+      layer.appendChild(boxEl);
+      renderedCount++;
+    }
+
+    if (renderedCount === 0) return false;
+
+    const toolbar = document.createElement('div');
+    toolbar.className = 'vt-inplace-toolbar';
+    toolbar.addEventListener('mousedown', (e) => e.stopPropagation());
+    toolbar.addEventListener('click', (e) => e.stopPropagation());
+
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.textContent = '对比原文';
+    toggleBtn.addEventListener('click', () => {
+      const showingOrig = layer.classList.toggle('vt-show-orig');
+      toggleBtn.textContent = showingOrig ? '显示译文' : '对比原文';
+    });
+
+    const cardBtn = document.createElement('button');
+    cardBtn.type = 'button';
+    cardBtn.textContent = '详情卡片';
+    cardBtn.addEventListener('click', () => {
+      ensureImageUI();
+      positionImageCardNearTarget(targetEl);
+      imgCardEl.classList.add('vt-open');
+    });
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.textContent = '复制';
+    copyBtn.addEventListener('click', () => {
+      if (res.translated) {
+        navigator.clipboard.writeText(res.translated).catch(() => {});
+        copyBtn.textContent = '已复制';
+        setTimeout(() => { copyBtn.textContent = '复制'; }, 1200);
+      }
+    });
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.textContent = '关闭';
+    closeBtn.addEventListener('click', () => removeInPlaceLayer());
+
+    toolbar.append(toggleBtn, cardBtn, copyBtn, closeBtn);
+    layer.appendChild(toolbar);
+
+    const mountRoot = document.fullscreenElement || document.webkitFullscreenElement || document.body;
+    mountRoot.appendChild(layer);
+    inPlaceLayerEl = layer;
+    inPlaceTargetEl = targetEl;
+    return true;
+  }
 
   function ensureImageUI() {
     if (!imgHoverBtn) {
@@ -1481,7 +1918,7 @@
         e.preventDefault();
         e.stopPropagation();
         if (hoveredImgSrc) {
-          runImageTranslation(hoveredImgSrc);
+          runImageTranslation(hoveredImgSrc, hoveredImgEl);
         }
       });
     }
@@ -1524,16 +1961,47 @@
       .replace(/>/g, '&gt;');
   }
 
-  async function runImageTranslation(srcUrl) {
+  function tryGrabImgDataUrlFast(imgEl) {
+    if (!imgEl || imgEl.tagName !== 'IMG' || !imgEl.complete || !imgEl.naturalWidth) return null;
+    try {
+      const maxDim = 1024;
+      const scale = Math.min(1, maxDim / Math.max(imgEl.naturalWidth, imgEl.naturalHeight));
+      const w = Math.max(1, Math.round(imgEl.naturalWidth * scale));
+      const h = Math.max(1, Math.round(imgEl.naturalHeight * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      canvas.getContext('2d').drawImage(imgEl, 0, 0, w, h);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+      if (dataUrl && dataUrl.length > 200) return { dataUrl, width: w, height: h };
+    } catch (_) {}
+    return null;
+  }
+
+  async function runImageTranslation(srcUrl, targetEl = null, captureMeta = null) {
     ensureImageUI();
+    if (targetEl) {
+      positionImageCardNearTarget(targetEl);
+    }
     const bodyEl = imgCardEl.querySelector('#vt-img-body');
-    bodyEl.innerHTML = '<div class="vt-card-zh">正在识别图片文字并翻译为中文…</div>';
+    bodyEl.innerHTML = '<div class="vt-card-zh">正在极速识别并翻译画面文字…</div>';
     imgCardEl.classList.add('vt-open');
+
+    // 网页大图若同源未污染，直接从已渲染 DOM 秒抓压缩图，省去后台二次网络下载
+    let effectiveSrc = srcUrl;
+    let effectiveMeta = captureMeta;
+    if (!srcUrl.startsWith('data:') && targetEl?.tagName === 'IMG') {
+      const fastGrab = tryGrabImgDataUrlFast(targetEl);
+      if (fastGrab) {
+        effectiveSrc = fastGrab.dataUrl;
+        effectiveMeta = { ...(captureMeta || {}), width: fastGrab.width, height: fastGrab.height, dataUrl: fastGrab.dataUrl };
+      }
+    }
 
     try {
       const res = await chrome.runtime.sendMessage({
         type: 'TRANSLATE_IMAGE',
-        srcUrl
+        srcUrl: effectiveSrc
       });
       if (!res?.ok) {
         bodyEl.innerHTML = `<div class="vt-card-error">${escapeHtml(res?.error || '图片翻译失败')}</div>`;
@@ -1548,8 +2016,23 @@
         ${origBlock}
         <div class="vt-card-engine">引擎：${escapeHtml(res.engine || '默认')}</div>
       `;
+
+      // 若返回了逐块坐标，直接将译文原位覆盖在图片/视频原文位置并自动收起侧边卡片；无坐标则保留在原文旁边的卡片
+      if (targetEl && Array.isArray(res.blocks) && res.blocks.length > 0) {
+        const applied = await renderInPlaceTranslation(targetEl, res, {
+          ...(effectiveMeta || {}),
+          dataUrl: effectiveMeta?.dataUrl || (effectiveSrc.startsWith('data:') ? effectiveSrc : '')
+        });
+        if (applied) {
+          imgCardEl.classList.remove('vt-open');
+        }
+      }
     } catch (err) {
-      bodyEl.innerHTML = `<div class="vt-card-error">请求异常：${escapeHtml(err.message || String(err))}</div>`;
+      const msg = err?.message || String(err);
+      const friendly = /context invalidated/i.test(msg)
+        ? '插件刚刚已更新，请按 ⌘+R 刷新当前页面后再点击「译屏 / 译图」'
+        : `请求异常：${msg}`;
+      bodyEl.innerHTML = `<div class="vt-card-error">${escapeHtml(friendly)}</div>`;
     }
   }
 
@@ -1566,6 +2049,7 @@
     ensureImageUI();
     if (hideImgBtnTimer) clearTimeout(hideImgBtnTimer);
     hoveredImgSrc = src;
+    hoveredImgEl = img;
     imgHoverBtn.style.left = `${Math.min(window.innerWidth - 68, Math.max(8, rect.right - 56))}px`;
     imgHoverBtn.style.top = `${Math.min(window.innerHeight - 36, Math.max(8, rect.top + 8))}px`;
     imgHoverBtn.style.display = 'block';
@@ -1579,10 +2063,191 @@
   });
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && imgCardEl?.classList.contains('vt-open')) {
-      imgCardEl.classList.remove('vt-open');
+    if (e.key === 'Escape') {
+      if (imgCardEl?.classList.contains('vt-open')) {
+        imgCardEl.classList.remove('vt-open');
+      }
+      removeInPlaceLayer();
     }
   });
+
+  // ================= 暂停视频画面文字翻译（YouTube / X / B站） =================
+  let frameBtnEl = null;
+  let frameBtnVideo = null;
+
+  function cropDataUrlToRect(dataUrl, rect, dpr) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const sx = Math.max(0, Math.round(rect.left * dpr));
+          const sy = Math.max(0, Math.round(rect.top * dpr));
+          const sw = Math.min(img.width - sx, Math.round(rect.width * dpr));
+          const sh = Math.min(img.height - sy, Math.round(rect.height * dpr));
+          if (sw < 20 || sh < 20) {
+            reject(new Error('视频画面区域过小'));
+            return;
+          }
+          const scale = Math.min(1, 1280 / Math.max(sw, sh));
+          const cw = Math.max(1, Math.round(sw * scale));
+          const ch = Math.max(1, Math.round(sh * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = cw;
+          canvas.height = ch;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, sx, sy, sw, sh, 0, 0, cw, ch);
+          resolve({ dataUrl: canvas.toDataURL('image/jpeg', 0.86), width: cw, height: ch });
+        } catch (err) {
+          reject(err);
+        }
+      };
+      img.onerror = () => reject(new Error('截屏解码失败'));
+      img.src = dataUrl;
+    });
+  }
+
+  async function captureVideoFrameDataUrl(video) {
+    if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+      throw new Error('视频画面尚未加载完成');
+    }
+
+    // 1. 优先直接通过 Canvas 抓取当前视频帧（零闪烁、不依赖视口）
+    try {
+      const scale = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
+      const w = Math.max(1, Math.round(video.videoWidth * scale));
+      const h = Math.max(1, Math.round(video.videoHeight * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(video, 0, 0, w, h);
+      const url = canvas.toDataURL('image/jpeg', 0.86);
+      if (url && url.length > 200) return { dataUrl: url, width: w, height: h };
+    } catch (_) {
+      // 跨域受限视频（tainted canvas）自动回退到扩展标签页截屏并精确裁剪视频区域
+    }
+
+    const rect = getMediaContentRect(video);
+    if (rect.width < 40 || rect.height < 40) {
+      throw new Error('当前视频未在可见区域内');
+    }
+
+    // 截屏瞬间隐藏悬浮按钮与字幕层，避免遮挡画面文字
+    const prevBtnHidden = frameBtnEl?.classList.contains('vt-hidden');
+    const prevOverlayHidden = overlayEl?.classList.contains('vt-hidden');
+    if (frameBtnEl) frameBtnEl.classList.add('vt-hidden');
+    if (overlayEl) overlayEl.classList.add('vt-hidden');
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+    let tabRes = null;
+    try {
+      tabRes = await safeSendMessage({ type: 'CAPTURE_VISIBLE_TAB' });
+    } finally {
+      if (frameBtnEl && !prevBtnHidden) frameBtnEl.classList.remove('vt-hidden');
+      if (overlayEl && !prevOverlayHidden) overlayEl.classList.remove('vt-hidden');
+    }
+
+    if (!tabRes?.ok || !tabRes.dataUrl) {
+      throw new Error(tabRes?.error || '无法截取当前视频画面');
+    }
+    return await cropDataUrlToRect(tabRes.dataUrl, rect, window.devicePixelRatio || 1);
+  }
+
+  function hideFrameTranslateButton() {
+    if (frameBtnEl) {
+      frameBtnEl.classList.add('vt-hidden');
+    }
+  }
+
+  function showFrameTranslateButton(video) {
+    if (!IS_YOUTUBE && !IS_X && !IS_BILIBILI) return;
+    if (!video || !video.paused || video.readyState < 2 || !video.videoWidth) return;
+    const rect = video.getBoundingClientRect();
+    if (rect.width < 180 || rect.height < 100) return;
+
+    const { host } = getVideoOverlayHost(video);
+    if (!host || host === document.body || host === document.documentElement) return;
+
+    if (!frameBtnEl) {
+      frameBtnEl = document.createElement('button');
+      frameBtnEl.id = 'vt-frame-btn';
+      frameBtnEl.type = 'button';
+      frameBtnEl.className = 'vt-hidden';
+      frameBtnEl.title = '识别并翻译当前暂停画面中的文字';
+      frameBtnEl.innerHTML = '<span class="vt-frame-dot"></span><span>译屏</span>';
+      frameBtnEl.addEventListener('mousedown', (e) => e.stopPropagation());
+      frameBtnEl.addEventListener('pointerdown', (e) => e.stopPropagation());
+      frameBtnEl.addEventListener('click', async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const targetVideo = frameBtnVideo || activeVideo || pickBestVideo();
+        if (!targetVideo) return;
+        const labelSpan = frameBtnEl.querySelector('span:last-child');
+        if (labelSpan) labelSpan.textContent = '截屏中…';
+        frameBtnEl.disabled = true;
+        try {
+          const captured = await captureVideoFrameDataUrl(targetVideo);
+          await runImageTranslation(captured.dataUrl, targetVideo, {
+            width: captured.width,
+            height: captured.height
+          });
+        } catch (err) {
+          ensureImageUI();
+          const bodyEl = imgCardEl.querySelector('#vt-img-body');
+          bodyEl.innerHTML = `<div class="vt-card-error">${escapeHtml(err?.message || '画面文字翻译失败')}</div>`;
+          imgCardEl.classList.add('vt-open');
+        } finally {
+          frameBtnEl.disabled = false;
+          if (labelSpan) labelSpan.textContent = '译屏';
+        }
+      });
+    }
+
+    if (frameBtnEl.parentElement !== host) {
+      host.appendChild(frameBtnEl);
+    }
+    frameBtnVideo = video;
+    frameBtnEl.classList.remove('vt-hidden');
+  }
+
+  // 全局捕获态监听任意视频暂停/播放事件，无需先开启字幕也能在暂停时立刻弹出「译屏」
+  if (IS_YOUTUBE || IS_X || IS_BILIBILI) {
+    document.addEventListener(
+      'pause',
+      (e) => {
+        const v = e.target;
+        if (v && v.tagName === 'VIDEO' && !v.ended) {
+          setTimeout(() => {
+            if (v.paused && !v.ended) {
+              showFrameTranslateButton(v);
+            }
+          }, 120);
+        }
+      },
+      true
+    );
+    document.addEventListener(
+      'play',
+      (e) => {
+        if (e.target && e.target.tagName === 'VIDEO') {
+          hideFrameTranslateButton();
+          if (inPlaceTargetEl === e.target) {
+            removeInPlaceLayer();
+          }
+        }
+      },
+      true
+    );
+    document.addEventListener(
+      'seeking',
+      (e) => {
+        if (e.target && e.target.tagName === 'VIDEO' && !e.target.paused) {
+          hideFrameTranslateButton();
+        }
+      },
+      true
+    );
+  }
 
   // ================= 事件与消息监听 =================
 
@@ -1768,6 +2433,10 @@
           lastSpokenText = '';
           pickBestChineseVoice();
         }
+        if (activeTtsAudio && !activeTtsAudio.paused) {
+          activeTtsAudio.preservesPitch = true;
+          activeTtsAudio.playbackRate = Math.max(0.75, Math.min(2.0, Number(settings.ttsRate) || 1.15));
+        }
         applyOverlayStyle();
         sendResponse({ ok: true });
         break;
@@ -1823,11 +2492,12 @@
         const hasNativeTrack = Boolean(video?.textTracks && video.textTracks.length > 0);
         const hasYtDomCap = Boolean(getYouTubeDomCaptionText());
         const hasXCap = IS_X && hasXNativeSubtitles(video);
+        const hasBiliCap = IS_BILIBILI && hasBilibiliNativeSubtitles(video);
         sendResponse({
           ok: true,
-          site: IS_YOUTUBE ? 'YouTube' : IS_X ? 'X (Twitter)' : HOST,
+          site: IS_YOUTUBE ? 'YouTube' : IS_X ? 'X (Twitter)' : IS_BILIBILI ? 'Bilibili (B站)' : HOST,
           hasVideo: Boolean(video),
-          hasSubtitles: interceptedCues.length > 0 || hasNativeTrack || hasYtDomCap || hasXCap,
+          hasSubtitles: interceptedCues.length > 0 || hasNativeTrack || hasYtDomCap || hasXCap || hasBiliCap,
           cueCount: interceptedCues.length,
           audioCapturing
         });
@@ -1868,7 +2538,9 @@
       const btnVideo = btn.__vtVideoEl || pickBestVideo();
       const isOn = IS_X
         ? (capturingNow || (settings.enabled && hasXNativeSubtitles(btnVideo)))
-        : (settings.enabled || capturingNow);
+        : IS_BILIBILI
+          ? (capturingNow || (settings.enabled && hasBilibiliNativeSubtitles(btnVideo)))
+          : (settings.enabled || capturingNow);
       btn.classList.toggle('vt-player-active', isOn);
       btn.classList.toggle('vt-player-capturing', capturingNow);
       btn.title = isPretranscribing
@@ -2321,6 +2993,7 @@
     if (cachedCues && cachedCues.length > 0) {
       activeVideo = video;
       interceptedCues = cachedCues;
+      interceptedCuesVideo = video;
       lastRenderedOrig = '';
       lastDisplayedZh = '';
       refreshPlayerButtonsState();
@@ -2360,6 +3033,7 @@
         activeVideo = video;
         currentVideoCacheKey = source.cacheKey;
         interceptedCues = res.cues;
+        interceptedCuesVideo = video;
         lastRenderedOrig = '';
         lastDisplayedZh = '';
         if (video.muted) {
@@ -2463,11 +3137,16 @@
     e.stopPropagation();
 
     if (videoEl) {
+      if (interceptedCuesVideo && interceptedCuesVideo !== videoEl) {
+        interceptedCues = [];
+        interceptedCuesVideo = null;
+      }
       activeVideo = videoEl;
     }
 
     // 如果正在音频识别或极速预转写，点击即彻底停止并熄灭图标
     if (audioCapturing || directCaptureActive || isPretranscribing) {
+      autoAsrSuppressedVideo = videoEl || activeVideo || pickBestVideo();
       pretranscribeSeq += 1;
       isPretranscribing = false;
       stopDirectAudioCapture(false);
@@ -2535,7 +3214,33 @@
         return;
       }
 
-      // 无字幕 X 视频：自动开启页面内音频实时识别
+      // 无字幕 X 视频：手动点击译字图标时解除自动识别抑制并立即启动音频识别
+      autoAsrSuppressedVideo = null;
+      autoAsrAttemptedVideos.add(v);
+      await startAutoAudioCapture(v);
+      return;
+    }
+
+    // B站 (Bilibili)：有软字幕时一键开关双语翻译，无字幕（生肉外语视频/直播）自动启动音频实时识别
+    if (IS_BILIBILI) {
+      const v = videoEl || pickBestVideo();
+      if (hasBilibiliNativeSubtitles(v)) {
+        settings.enabled = !settings.enabled;
+        await safeStorageSet({ enabled: settings.enabled });
+        applyOverlayStyle();
+        if (settings.enabled) {
+          syncSubtitles();
+          showSubtitle('已开启 B站双语字幕翻译', '', 'VideoTrans', 2000, false);
+        } else {
+          stopDubbing(true);
+          hideSubtitle();
+        }
+        refreshPlayerButtonsState();
+        return;
+      }
+
+      autoAsrSuppressedVideo = null;
+      autoAsrAttemptedVideos.add(v);
       await startAutoAudioCapture(v);
     }
   }
@@ -2612,10 +3317,34 @@
     });
   }
 
+  function injectBilibiliPlayerButton() {
+    if (!IS_BILIBILI || !chrome.runtime?.id) return;
+    const rightControls = document.querySelector(
+      '.bpx-player-control-bottom-right, .bilibili-player-video-control-bottom-right'
+    );
+    if (!rightControls || rightControls.querySelector('[data-vt-player-btn="1"]')) return;
+
+    const videoEl =
+      document.querySelector('.bpx-player-video-wrap video, .bilibili-player-video video') ||
+      document.querySelector('video');
+    const btn = createPlayerButton('bpx-player-ctrl-btn vt-bili-btn', videoEl);
+    const anchor =
+      rightControls.querySelector('.bpx-player-ctrl-subtitle, .bpx-player-ctrl-setting, .bpx-player-ctrl-full') ||
+      rightControls.querySelector('.bilibili-player-video-btn-subtitle, .bilibili-player-video-btn-setting, .bilibili-player-video-btn-fullscreen');
+
+    if (anchor && anchor.parentElement === rightControls) {
+      rightControls.insertBefore(btn, anchor);
+    } else {
+      rightControls.prepend(btn);
+    }
+    refreshPlayerButtonsState();
+  }
+
   function scanAndInjectPlayerButtons() {
     if (!chrome.runtime?.id) return;
     if (IS_YOUTUBE) injectYouTubePlayerButton();
     if (IS_X) injectXPlayerButtons();
+    if (IS_BILIBILI) injectBilibiliPlayerButton();
   }
 
   const playerObserver = new MutationObserver(() => {

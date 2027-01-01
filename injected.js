@@ -1,9 +1,10 @@
-// 运行在页面 MAIN world，仅在 YouTube / X 拦截字幕与视频源网络请求，并进行断句重组
+// 运行在页面 MAIN world，仅在 YouTube / X / Bilibili 拦截字幕与视频源网络请求，并进行断句重组
 (function () {
   const HOST = location.hostname;
   const IS_YOUTUBE_HOST = HOST.includes('youtube.com') || HOST.includes('youtube-nocookie.com');
   const IS_X_HOST = HOST === 'x.com' || HOST.endsWith('.x.com') || HOST.includes('twitter.com');
-  if (!IS_YOUTUBE_HOST && !IS_X_HOST) return;
+  const IS_BILIBILI_HOST = HOST === 'bilibili.com' || HOST.endsWith('.bilibili.com');
+  if (!IS_YOUTUBE_HOST && !IS_X_HOST && !IS_BILIBILI_HOST) return;
 
   if (window.__VIDEOTRANS_HOOKED__) return;
   window.__VIDEOTRANS_HOOKED__ = true;
@@ -16,6 +17,9 @@
     const lower = url.toLowerCase();
     return (
       lower.includes('/api/timedtext') ||
+      lower.includes('aisubtitle.hdslb.com') ||
+      lower.includes('/bfs/subtitle/') ||
+      lower.includes('/bfs/ai_subtitle/') ||
       /\.vtt(\?|$|#)/.test(lower) ||
       /\.srt(\?|$|#)/.test(lower) ||
       /\.ttml(\?|$|#)/.test(lower) ||
@@ -74,6 +78,20 @@
       const start = (ev.tStartMs || 0) / 1000;
       const dur = (ev.dDurationMs || 2500) / 1000;
       cues.push({ start, end: start + dur, text });
+    }
+    return cues;
+  }
+
+  function parseBilibiliJson(json) {
+    if (!json || !Array.isArray(json.body)) return [];
+    const cues = [];
+    for (const item of json.body) {
+      const text = String(item?.content || '').replace(/\n/g, ' ').replace(/\s+/g, ' ').trim();
+      if (!text) continue;
+      const start = Number(item.from);
+      const end = Number(item.to);
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+      cues.push({ start, end, text });
     }
     return cues;
   }
@@ -252,7 +270,11 @@
     const trimmed = rawText.trim();
     if (trimmed.startsWith('{')) {
       try {
-        cues = parseYouTubeJson3(JSON.parse(trimmed));
+        const parsed = JSON.parse(trimmed);
+        cues = parseYouTubeJson3(parsed);
+        if (cues.length === 0) {
+          cues = parseBilibiliJson(parsed);
+        }
       } catch (_) {}
     } else if (trimmed.startsWith('WEBVTT') || trimmed.includes('-->')) {
       cues = parseVttOrSrt(trimmed);
@@ -263,11 +285,14 @@
     const normalized = mergeFragmentedCues(cues);
     if (normalized.length > 0) {
       const isYouTubeTrack = typeof url === 'string' && url.includes('/api/timedtext');
+      const isBilibiliTrack =
+        typeof url === 'string' &&
+        (url.includes('hdslb.com') || url.includes('/bfs/subtitle/') || url.includes('/bfs/ai_subtitle/'));
       emitCapturedTrack({
         source: 'VIDEOTRANS_INJECTED',
         type: 'SUBTITLE_TRACK_CAPTURED',
         url: url || '',
-        replace: isYouTubeTrack,
+        replace: isYouTubeTrack || isBilibiliTrack,
         cues: normalized
       });
     }

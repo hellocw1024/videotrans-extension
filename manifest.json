@@ -41,7 +41,8 @@
         "*://x.com/*",
         "*://*.x.com/*",
         "*://twitter.com/*",
-        "*://*.twitter.com/*"
+        "*://*.twitter.com/*",
+        "*://*.bilibili.com/*"
       ],
       "js": ["injected.js"],
       "run_at": "document_start",
@@ -65,7 +66,8 @@
         "*://x.com/*",
         "*://*.x.com/*",
         "*://twitter.com/*",
-        "*://*.twitter.com/*"
+        "*://*.twitter.com/*",
+        "*://*.bilibili.com/*"
       ]
     },
     {
