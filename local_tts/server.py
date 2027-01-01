@@ -1,5 +1,9 @@
+import base64
 import io
+import json
 import os
+import subprocess
+import tempfile
 import threading
 from typing import Optional
 
@@ -43,6 +47,17 @@ class SpeechRequest(BaseModel):
     response_format: Optional[str] = "wav"
 
 
+class OcrRequest(BaseModel):
+    base64: str
+    mime_type: Optional[str] = "image/jpeg"
+
+
+MAC_OCR_BIN = os.environ.get(
+    "VIDEOTRANS_MAC_OCR_BIN",
+    os.path.expanduser("~/.local/share/videotrans/mac_ocr"),
+)
+
+
 def get_tts():
     global _tts, _cloned_codes
     with _tts_lock:
@@ -60,7 +75,95 @@ def get_tts():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "engine": "neutts-mini-1", "ready": _tts is not None, "default_voice": DEFAULT_VOICE}
+    return {
+        "ok": True,
+        "engine": "neutts-mini-1",
+        "ready": _tts is not None,
+        "default_voice": DEFAULT_VOICE,
+        "mac_ocr": os.path.isfile(MAC_OCR_BIN) and os.access(MAC_OCR_BIN, os.X_OK),
+    }
+
+
+_ocr_proc = None
+_ocr_lock = threading.Lock()
+
+
+def _ensure_ocr_daemon():
+    global _ocr_proc
+    if _ocr_proc is not None and _ocr_proc.poll() is None:
+        return _ocr_proc
+    _ocr_proc = subprocess.Popen(
+        [MAC_OCR_BIN, "--daemon"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+    return _ocr_proc
+
+
+def _run_warm_ocr(image_path: str) -> dict:
+    global _ocr_proc
+    with _ocr_lock:
+        for attempt in range(2):
+            proc = _ensure_ocr_daemon()
+            try:
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(image_path + "\n")
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                if not line:
+                    raise RuntimeError("mac_ocr daemon closed")
+                return json.loads(line)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                _ocr_proc = None
+                if attempt == 1:
+                    raise
+
+
+@app.post("/v1/ocr")
+def ocr_image(req: OcrRequest):
+    if not os.path.isfile(MAC_OCR_BIN) or not os.access(MAC_OCR_BIN, os.X_OK):
+        raise HTTPException(status_code=501, detail="mac_ocr binary not installed")
+    raw_b64 = (req.base64 or "").strip()
+    if not raw_b64:
+        raise HTTPException(status_code=400, detail="empty base64 image")
+    if "," in raw_b64 and raw_b64.startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+
+    try:
+        img_bytes = base64.b64decode(raw_b64)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"invalid base64: {exc}")
+
+    ext = ".png" if "png" in (req.mime_type or "").lower() else ".jpg"
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
+            tmp.write(img_bytes)
+            tmp_path = tmp.name
+
+        data = _run_warm_ocr(tmp_path)
+        if data.get("error"):
+            raise HTTPException(status_code=500, detail=str(data["error"])[:200])
+        return {
+            "ok": True,
+            "width": data.get("width", 0),
+            "height": data.get("height", 0),
+            "text": data.get("text", ""),
+            "lineBoxes": data.get("lineBoxes", []),
+        }
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 @app.post("/v1/audio/speech")
